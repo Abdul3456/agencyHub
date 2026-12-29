@@ -1,0 +1,6 @@
+{
+  "name": "Meridian",
+  "description": "Ultra-minimalist spatial-glass team and task management with orbital org-nodes, owner-governed task approvals, proof-of-work tracking, and real-time messaging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,492 @@
+rules_version = '2';
+
+// Meridian — Role-Based Firestore Security Rules (Production)
+// Roles: owner (workspace creator), manager (can propose tasks for approval & work assigned tasks), employee (executes assigned tasks)
+// Review and tighten rules further before broad public deployment.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Core Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCode(code) {
+      return code is string && code.size() >= 3 && code.size() <= 24 && code.matches('^[A-Z0-9\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isBoundedList(data, key, maxLen) {
+      return !(key in data) || (data[key] is list && data[key].size() <= maxLen);
+    }
+
+    function isValidRole(role) {
+      return role in ['owner', 'manager', 'employee'];
+    }
+
+    // --- Master Gate Relational Helpers ---
+    function businessDoc(businessId) {
+      return get(/databases/$(database)/documents/businesses/$(businessId));
+    }
+
+    function businessExists(businessId) {
+      return exists(/databases/$(database)/documents/businesses/$(businessId));
+    }
+
+    function isBusinessOwner(businessId) {
+      return isSignedIn() && businessExists(businessId) && businessDoc(businessId).data.ownerUid == request.auth.uid;
+    }
+
+    function memberPath(businessId, uid) {
+      return /databases/$(database)/documents/businesses/$(businessId)/members/$(uid);
+    }
+
+    function isBusinessMember(businessId) {
+      return isSignedIn() && (
+        isBusinessOwner(businessId) ||
+        (exists(memberPath(businessId, request.auth.uid)) &&
+          get(memberPath(businessId, request.auth.uid)).data.status == 'active')
+      );
+    }
+
+    function memberRole(businessId) {
+      return isBusinessOwner(businessId)
+        ? 'owner'
+        : get(memberPath(businessId, request.auth.uid)).data.role;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'activeBusinessId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'activeBusinessId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() <= 256
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isOptionalString(data, 'photoURL', 1000)
+        && data.activeBusinessId is string && data.activeBusinessId.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserMembership(data) {
+      return data.keys().hasAll(['businessId', 'businessName', 'role', 'joinedAt'])
+        && data.keys().hasOnly(['businessId', 'businessName', 'role', 'joinedAt'])
+        && isValidId(data.businessId)
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120
+        && isValidRole(data.role)
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidInviteCode(data) {
+      return data.keys().hasAll(['code', 'businessId', 'businessName', 'ownerUid', 'active', 'createdAt'])
+        && data.keys().hasOnly(['code', 'businessId', 'businessName', 'ownerUid', 'active', 'createdAt'])
+        && isValidCode(data.code)
+        && isValidId(data.businessId)
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120
+        && isValidId(data.ownerUid)
+        && data.active is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBusiness(data) {
+      return data.keys().hasAll(['id', 'name', 'ownerUid', 'inviteCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'industry', 'ownerUid', 'inviteCode', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isOptionalString(data, 'industry', 80)
+        && isValidId(data.ownerUid)
+        && isValidCode(data.inviteCode)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll(['uid', 'businessId', 'displayName', 'email', 'role', 'title', 'employeeCode', 'status', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'businessId', 'displayName', 'email', 'photoURL', 'role', 'title', 'employeeCode', 'status', 'salary', 'rating', 'joinedAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isValidId(data.businessId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 256
+        && isOptionalString(data, 'photoURL', 1000)
+        && isValidRole(data.role)
+        && data.title is string && data.title.size() <= 80
+        && data.employeeCode is string && data.employeeCode.size() >= 2 && data.employeeCode.size() <= 24
+        && data.status in ['active', 'removed']
+        && isOptionalNumber(data, 'salary', 0, 100000000)
+        && isOptionalNumber(data, 'rating', 0, 5)
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'assignmentType', 'broadcastAll', 'assignedToUids', 'createdByUid', 'createdByName', 'createdByRole', 'startDate', 'deadline', 'progress', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'assignmentType', 'targetEmployeeCode', 'broadcastAll', 'assignedToUids', 'createdByUid', 'createdByName', 'createdByRole', 'approvedByUid', 'startDate', 'deadline', 'progress', 'attachments', 'proofOfWork', 'rating', 'reviewNote', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.businessId)
+        && data.taskCode is string && data.taskCode.size() >= 3 && data.taskCode.size() <= 24
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.description is string && data.description.size() <= 10000
+        && data.priority in ['Low', 'Medium', 'High', 'Urgent']
+        && data.status in ['todo', 'in_progress', 'in_review', 'completed', 'overdue', 'pending_owner_approval', 'rejected']
+        && data.assignmentType in ['owner_direct', 'manager_request_specific', 'manager_request_all']
+        && isOptionalString(data, 'targetEmployeeCode', 24)
+        && data.broadcastAll is bool
+        && data.assignedToUids is list && data.assignedToUids.size() <= 50
+        && (data.assignedToUids.size() == 0 || data.assignedToUids[0] is string)
+        && isValidId(data.createdByUid)
+        && data.createdByName is string && data.createdByName.size() <= 120
+        && isValidRole(data.createdByRole)
+        && isOptionalString(data, 'approvedByUid', 128)
+        && data.startDate is string && data.startDate.size() <= 40
+        && data.deadline is string && data.deadline.size() <= 40
+        && data.progress is number && data.progress >= 0 && data.progress <= 100
+        && isBoundedList(data, 'attachments', 20)
+        && isBoundedList(data, 'proofOfWork', 20)
+        && isOptionalNumber(data, 'rating', 0, 5)
+        && isOptionalString(data, 'reviewNote', 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['id', 'taskId', 'authorUid', 'authorName', 'authorRole', 'text', 'createdAt'])
+        && data.keys().hasOnly(['id', 'taskId', 'authorUid', 'authorName', 'authorRole', 'text', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.taskId)
+        && isValidId(data.authorUid)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
+        && isValidRole(data.authorRole)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGroupMessage(data) {
+      return data.keys().hasAll(['id', 'businessId', 'senderUid', 'senderName', 'senderRole', 'text', 'type', 'createdAt'])
+        && data.keys().hasOnly(['id', 'businessId', 'senderUid', 'senderName', 'senderRole', 'senderPhoto', 'text', 'type', 'attachmentUrl', 'attachmentName', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.businessId)
+        && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
+        && isValidRole(data.senderRole)
+        && isOptionalString(data, 'senderPhoto', 1000)
+        && data.text is string && data.text.size() <= 3000
+        && data.type in ['text', 'voice', 'file']
+        && isOptionalString(data, 'attachmentUrl', 1000)
+        && isOptionalString(data, 'attachmentName', 200)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDirectMessage(data) {
+      return data.keys().hasAll(['id', 'channelId', 'participants', 'senderUid', 'senderName', 'text', 'createdAt'])
+        && data.keys().hasOnly(['id', 'channelId', 'participants', 'senderUid', 'senderName', 'senderPhoto', 'text', 'createdAt'])
+        && isValidId(data.id)
+        && data.channelId is string && data.channelId.size() >= 3 && data.channelId.size() <= 260
+        && data.participants is list && data.participants.size() == 2
+        && data.participants[0] is string && data.participants[1] is string
+        && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
+        && isOptionalString(data, 'senderPhoto', 1000)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 3000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['id', 'businessId', 'actorUid', 'actorName', 'actorRole', 'action', 'detail', 'targetType', 'createdAt'])
+        && data.keys().hasOnly(['id', 'businessId', 'actorUid', 'actorName', 'actorRole', 'action', 'detail', 'targetType', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.businessId)
+        && isValidId(data.actorUid)
+        && data.actorName is string && data.actorName.size() <= 120
+        && isValidRole(data.actorRole)
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+        && data.detail is string && data.detail.size() <= 500
+        && data.targetType in ['member', 'task', 'approval', 'message', 'workspace', 'salary']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'businessId', 'recipientUid', 'title', 'body', 'type', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'businessId', 'recipientUid', 'title', 'body', 'type', 'read', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.businessId)
+        && data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.body is string && data.body.size() <= 400
+        && data.type in ['task', 'approval', 'message', 'system']
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    // --- 1. Private User Profile (PII isolated to owner UID) ---
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+      allow list: if false;
+      allow create: if isVerified() && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidUser(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'activeBusinessId', 'updatedAt']);
+      allow delete: if false;
+
+      match /memberships/{businessId} {
+        allow get: if isSignedIn() && isValidId(uid) && isValidId(businessId) && request.auth.uid == uid;
+        allow list: if isSignedIn() && request.auth.uid == uid;
+        allow create: if isVerified() && isValidId(uid) && isValidId(businessId)
+          && request.auth.uid == uid
+          && isValidUserMembership(incoming())
+          && incoming().businessId == businessId
+          && incoming().joinedAt == request.time;
+        allow update: if isVerified() && isValidId(uid) && isValidId(businessId)
+          && isValidUserMembership(incoming())
+          && incoming().businessId == existing().businessId
+          && incoming().joinedAt == existing().joinedAt
+          && (request.auth.uid == uid || isBusinessOwner(businessId))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'role']);
+        allow delete: if isVerified() && isValidId(uid) && isValidId(businessId)
+          && (request.auth.uid == uid || isBusinessOwner(businessId));
+      }
+    }
+
+    // --- 2. Invite Code Direct Lookup ---
+    match /inviteCodes/{code} {
+      allow get: if isSignedIn() && isValidCode(code);
+      allow list: if false;
+      allow create: if isVerified() && isValidCode(code)
+        && isValidInviteCode(incoming())
+        && incoming().code == code
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isVerified() && isValidCode(code)
+        && isValidInviteCode(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().businessId == existing().businessId
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'businessName']);
+      allow delete: if isVerified() && isValidCode(code) && existing().ownerUid == request.auth.uid;
+    }
+
+    // --- 3. Businesses ---
+    match /businesses/{businessId} {
+      allow get: if isSignedIn() && isValidId(businessId) && isBusinessMember(businessId);
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerified() && isValidId(businessId)
+        && isValidBusiness(incoming())
+        && incoming().id == businessId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(businessId)
+        && isBusinessOwner(businessId)
+        && isValidBusiness(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'inviteCode', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(businessId) && isBusinessOwner(businessId);
+
+      // --- 3a. Workspace Members ---
+      match /members/{memberUid} {
+        allow get: if isSignedIn() && isValidId(businessId) && isValidId(memberUid) && isBusinessMember(businessId);
+        allow list: if isSignedIn() && isBusinessMember(businessId);
+        allow create: if isVerified() && isValidId(businessId) && isValidId(memberUid)
+          && isValidMember(incoming())
+          && incoming().uid == memberUid
+          && incoming().businessId == businessId
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (isBusinessOwner(businessId)) ||
+            (request.auth.uid == memberUid && incoming().role == 'owner' && getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid) ||
+            (request.auth.uid == memberUid && incoming().role in ['manager', 'employee'] && businessExists(businessId) && incoming().status == 'active')
+          );
+        allow update: if isVerified() && isValidId(businessId) && isValidId(memberUid)
+          && isValidMember(incoming())
+          && incoming().uid == existing().uid
+          && incoming().businessId == existing().businessId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && (
+            (isBusinessOwner(businessId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'role', 'title', 'employeeCode', 'status', 'salary', 'rating', 'updatedAt'])) ||
+            (request.auth.uid == memberUid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']))
+          );
+        allow delete: if isVerified() && isValidId(businessId) && isValidId(memberUid) && isBusinessOwner(businessId);
+      }
+
+      // --- 3b. Tasks & Strict Owner-Governed Approval Gate ---
+      match /tasks/{taskId} {
+        allow get: if isSignedIn() && isValidId(businessId) && isValidId(taskId) && isBusinessMember(businessId);
+        allow list: if isSignedIn() && isBusinessMember(businessId) && (
+          isBusinessOwner(businessId) ||
+          memberRole(businessId) == 'manager' ||
+          resource.data.status != 'pending_owner_approval'
+        );
+        allow create: if isVerified() && isValidId(businessId) && isValidId(taskId)
+          && isBusinessMember(businessId)
+          && isValidTask(incoming())
+          && incoming().id == taskId
+          && incoming().businessId == businessId
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (isBusinessOwner(businessId) && incoming().createdByRole == 'owner') ||
+            (memberRole(businessId) == 'manager'
+              && incoming().createdByRole == 'manager'
+              && incoming().status == 'pending_owner_approval'
+              && incoming().assignmentType in ['manager_request_specific', 'manager_request_all'])
+          );
+        allow update: if isVerified() && isValidId(businessId) && isValidId(taskId)
+          && isBusinessMember(businessId)
+          && isValidTask(incoming())
+          && incoming().id == existing().id
+          && incoming().businessId == existing().businessId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (isBusinessOwner(businessId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'priority', 'status', 'assignedToUids', 'targetEmployeeCode',
+              'broadcastAll', 'approvedByUid', 'startDate', 'deadline', 'progress',
+              'attachments', 'proofOfWork', 'rating', 'reviewNote', 'updatedAt'
+            ])) ||
+            ((request.auth.uid in existing().assignedToUids || existing().broadcastAll == true)
+              && existing().status in ['todo', 'in_progress', 'in_review', 'overdue']
+              && incoming().status in ['todo', 'in_progress', 'in_review']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'proofOfWork', 'attachments', 'updatedAt']))
+          );
+        allow delete: if isVerified() && isValidId(businessId) && isValidId(taskId) && isBusinessOwner(businessId);
+
+        match /comments/{commentId} {
+          allow get: if isSignedIn() && isValidId(businessId) && isValidId(taskId) && isValidId(commentId) && isBusinessMember(businessId);
+          allow list: if isSignedIn() && isBusinessMember(businessId);
+          allow create: if isVerified() && isValidId(businessId) && isValidId(taskId) && isValidId(commentId)
+            && isBusinessMember(businessId)
+            && isValidComment(incoming())
+            && incoming().id == commentId
+            && incoming().taskId == taskId
+            && incoming().authorUid == request.auth.uid
+            && incoming().authorRole == memberRole(businessId)
+            && incoming().createdAt == request.time;
+          allow update: if false;
+          allow delete: if isVerified() && isValidId(businessId) && isValidId(taskId) && isValidId(commentId) && isBusinessOwner(businessId);
+        }
+      }
+
+      // --- 3c. Public Company Group Chat (Owner-only delete authority) ---
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidId(businessId) && isValidId(messageId) && isBusinessMember(businessId);
+        allow list: if isSignedIn() && isBusinessMember(businessId);
+        allow create: if isVerified() && isValidId(businessId) && isValidId(messageId)
+          && isBusinessMember(businessId)
+          && isValidGroupMessage(incoming())
+          && incoming().id == messageId
+          && incoming().businessId == businessId
+          && incoming().senderUid == request.auth.uid
+          && incoming().senderRole == memberRole(businessId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isVerified() && isValidId(businessId) && isValidId(messageId) && isBusinessOwner(businessId);
+      }
+
+      // --- 3d. Direct Messages (1:1 private participant channels) ---
+      match /dmChannels/{channelId}/messages/{messageId} {
+        function isChannelParticipant() {
+          return isBusinessMember(businessId) && (
+            channelId.matches('^' + request.auth.uid + '_.*') ||
+            channelId.matches('.*_' + request.auth.uid + '$')
+          );
+        }
+
+        allow get: if isSignedIn() && isValidId(businessId) && isValidId(messageId) && isChannelParticipant();
+        allow list: if isSignedIn() && isChannelParticipant() && (request.auth.uid in resource.data.participants);
+        allow create: if isVerified() && isValidId(businessId) && isValidId(messageId)
+          && isChannelParticipant()
+          && isValidDirectMessage(incoming())
+          && incoming().id == messageId
+          && incoming().channelId == channelId
+          && incoming().senderUid == request.auth.uid
+          && request.auth.uid in incoming().participants
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isVerified() && isValidId(businessId) && isValidId(messageId) && isBusinessOwner(businessId);
+      }
+
+      // --- 3e. Activity Logs (Owner read, member append) ---
+      match /activityLogs/{logId} {
+        allow get: if isSignedIn() && isValidId(businessId) && isValidId(logId) && isBusinessOwner(businessId);
+        allow list: if isSignedIn() && isBusinessOwner(businessId);
+        allow create: if isVerified() && isValidId(businessId) && isValidId(logId)
+          && isBusinessMember(businessId)
+          && isValidActivityLog(incoming())
+          && incoming().id == logId
+          && incoming().businessId == businessId
+          && incoming().actorUid == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // --- 3f. Notifications ---
+      match /notifications/{notifId} {
+        allow get: if isSignedIn() && isValidId(businessId) && isValidId(notifId)
+          && isBusinessMember(businessId)
+          && (existing().recipientUid == request.auth.uid || existing().recipientUid == 'all' || isBusinessOwner(businessId));
+        allow list: if isSignedIn() && isBusinessMember(businessId)
+          && (resource.data.recipientUid == request.auth.uid || resource.data.recipientUid == 'all' || isBusinessOwner(businessId));
+        allow create: if isVerified() && isValidId(businessId) && isValidId(notifId)
+          && isBusinessMember(businessId)
+          && isValidNotification(incoming())
+          && incoming().id == notifId
+          && incoming().businessId == businessId
+          && incoming().createdAt == request.time;
+        allow update: if isVerified() && isValidId(businessId) && isValidId(notifId)
+          && isBusinessMember(businessId)
+          && isValidNotification(incoming())
+          && (existing().recipientUid == request.auth.uid || isBusinessOwner(businessId))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+        allow delete: if isVerified() && isValidId(businessId) && isValidId(notifId)
+          && (existing().recipientUid == request.auth.uid || isBusinessOwner(businessId));
+      }
+    }
+  }
+}
