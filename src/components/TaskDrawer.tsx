@@ -20,7 +20,14 @@ import {
   updateTaskProgress,
   uploadProofFile,
 } from '../lib/workspaceService';
-import { formatShortDate, formatTimestamp, plusDaysIso, statusLabel, todayIso } from '../lib/utils';
+import {
+  formatShortDate,
+  formatTimestamp,
+  isTaskVisibleToMember,
+  plusDaysIso,
+  statusLabel,
+  todayIso,
+} from '../lib/utils';
 import type {
   Member,
   Task,
@@ -570,7 +577,21 @@ export function TaskDrawer({
               <span>·</span>
               <span>Due {formatShortDate(task.deadline)}</span>
               <span>·</span>
-              <span>{task.broadcastAll ? 'All employees' : `${task.assignedToUids.length} assigned`}</span>
+              <span>
+                {task.broadcastAll
+                  ? 'All employees'
+                  : task.assignedToNames?.[0]
+                    ? `${task.assignedToNames[0]}${task.assignedToEmployeeCodes?.[0] ? ` (${task.assignedToEmployeeCodes[0]})` : ''}`
+                    : `${task.assignedToUids.length} assigned`}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] font-mono ink-muted tabular-nums -mt-3">
+              <span>Sent {formatTimestamp(task.createdAt)}</span>
+              {task.originalEmployeeCode &&
+                task.assignedToEmployeeCodes?.[0] &&
+                task.originalEmployeeCode !== task.assignedToEmployeeCodes[0] && (
+                  <span>· Originally assigned to {task.originalEmployeeCode}</span>
+                )}
             </div>
 
             {/* Description */}
@@ -600,8 +621,10 @@ export function TaskDrawer({
               </div>
             )}
 
-            {/* Execution Controls */}
-            {task.status !== 'pending_owner_approval' && task.status !== 'rejected' && (
+            {/* Execution Controls (Owner or current assignee only) */}
+            {(isOwner || isTaskVisibleToMember(task, currentMember)) &&
+              task.status !== 'pending_owner_approval' &&
+              task.status !== 'rejected' && (
               <div className="pt-4 border-t line-border space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-[12px] font-medium ink-muted">Progress</span>
@@ -678,7 +701,9 @@ export function TaskDrawer({
                 </div>
               )}
 
-              {task.status !== 'completed' && task.status !== 'rejected' && (
+              {(isOwner || isTaskVisibleToMember(task, currentMember)) &&
+                task.status !== 'completed' &&
+                task.status !== 'rejected' && (
                 <div className="space-y-2">
                   <input
                     value={proofNote}

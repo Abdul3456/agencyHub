@@ -1,7 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { Copy, LayoutGrid, List, Plus, Search, Send, Star } from 'lucide-react';
+import {
+  ArrowRightLeft,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Eye,
+  LayoutGrid,
+  List,
+  Plus,
+  Search,
+  Send,
+  Star,
+  X,
+} from 'lucide-react';
 import {
   formatShortDate,
+  formatTimestamp,
+  isOversightTask,
   isTaskDueToday,
   isTaskOverdue,
   isTaskVisibleToMember,
@@ -16,6 +31,13 @@ interface TasksViewProps {
   onOpenNewTask: () => void;
   onSelectTask: (task: Task) => void;
   onManagerAssign: (payload: { taskCode: string; employeeCode: string; note: string }) => Promise<void>;
+  onRequestReassign: (payload: {
+    sourceTask: Task;
+    currentEmployeeCode: string;
+    currentAssigneeName: string;
+    proposedEmployeeCode: string;
+    note: string;
+  }) => Promise<void>;
   onCopyCode: (code: string) => void;
 }
 
@@ -33,21 +55,31 @@ export function TasksView({
   onOpenNewTask,
   onSelectTask,
   onManagerAssign,
+  onRequestReassign,
   onCopyCode,
 }: TasksViewProps) {
   const isOwner = currentMember.role === 'owner';
   const isManager = currentMember.role === 'manager';
 
+  const [managerScope, setManagerScope] = useState<'my_tasks' | 'oversight'>('oversight');
   const [viewMode, setViewMode] = useState<'list' | 'board'>('list');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'today' | 'pending' | 'in_review' | 'completed' | 'overdue'>('all');
 
-  // Manager Task ID delegation state
+  // Manager Task ID delegation state (collapsible)
+  const [delegateOpen, setDelegateOpen] = useState(false);
   const [taskCodeInput, setTaskCodeInput] = useState('');
   const [empCodeInput, setEmpCodeInput] = useState('');
   const [managerNote, setManagerNote] = useState('');
   const [assigning, setAssigning] = useState(false);
   const [assignError, setAssignError] = useState('');
+
+  // Manager Approval-Gated Reassign Modal state
+  const [reassignTarget, setReassignTarget] = useState<Task | null>(null);
+  const [proposedEmpCode, setProposedEmpCode] = useState('');
+  const [reassignNote, setReassignNote] = useState('');
+  const [reassignSubmitting, setReassignSubmitting] = useState(false);
+  const [reassignError, setReassignError] = useState('');
 
   const memberByUid = useMemo(() => {
     const map = new Map<string, Member>();
@@ -55,39 +87,84 @@ export function TasksView({
     return map;
   }, [members]);
 
-  const visibleTasks = useMemo(
+  const activeMembers = useMemo(
+    () => members.filter((m) => m.status !== 'removed' && m.role !== 'owner'),
+    [members],
+  );
+
+  // Tasks strictly assigned to the current user (or all non-request tasks for Owner)
+  const myVisibleTasks = useMemo(
     () => tasks.filter((t) => isTaskVisibleToMember(t, currentMember)),
     [tasks, currentMember],
   );
 
+  // Mandatory Manager Oversight Feed: EVERY task created by the Owner
+  const oversightTasks = useMemo(
+    () => tasks.filter((t) => isOversightTask(t)),
+    [tasks],
+  );
+
+  // Map of taskId / taskCode that currently have a pending reassign_request
+  const pendingReassignTaskIds = useMemo(() => {
+    const set = new Set<string>();
+    tasks.forEach((t) => {
+      if (t.assignmentType === 'reassign_request' && t.status === 'pending_owner_approval') {
+        if (t.sourceTaskId) set.add(t.sourceTaskId);
+      }
+    });
+    return set;
+  }, [tasks]);
+
+  const isOversightMode = isManager && managerScope === 'oversight';
+  const baseTasks = isOversightMode ? oversightTasks : myVisibleTasks;
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return visibleTasks.filter((t) => {
+    return baseTasks.filter((t) => {
       if (filter === 'today' && !isTaskDueToday(t)) return false;
       if (filter === 'pending' && !['todo', 'pending', 'in_progress'].includes(t.status)) return false;
       if (filter === 'in_review' && t.status !== 'in_review') return false;
       if (filter === 'completed' && t.status !== 'completed') return false;
       if (filter === 'overdue' && !isTaskOverdue(t) && t.status !== 'overdue') return false;
       if (!q) return true;
+      const codeMatch = (t.assignedToEmployeeCodes || []).some((c) => c.toLowerCase().includes(q));
+      const nameMatch = (t.assignedToNames || []).some((n) => n.toLowerCase().includes(q));
       return (
         t.title.toLowerCase().includes(q) ||
         t.taskCode.toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q)
+        t.description.toLowerCase().includes(q) ||
+        codeMatch ||
+        nameMatch
       );
     });
-  }, [visibleTasks, filter, search]);
+  }, [baseTasks, filter, search]);
 
   const myRequests = useMemo(
     () => tasks.filter((t) => t.createdByUid === currentMember.uid && t.assignmentType !== 'owner_direct'),
     [tasks, currentMember.uid],
   );
 
+  function resolveCurrentAssignee(task: Task): { name: string; code: string; isBroadcast: boolean } {
+    if (task.broadcastAll || task.targetType === 'all' || task.assignedTo === 'ALL') {
+      return { name: 'All employees', code: 'ALL', isBroadcast: true };
+    }
+    const uid = task.assignedToUids?.[0] || (task.assignedTo && task.assignedTo !== 'ALL' ? task.assignedTo : '');
+    const fromMember = uid ? memberByUid.get(uid) : undefined;
+    const storedName = task.assignedToNames?.[0];
+    const storedCode = task.assignedToEmployeeCodes?.[0] || task.targetEmployeeCode || '';
+    const extraCount = (task.assignedToUids?.length || 0) > 1 ? task.assignedToUids.length - 1 : 0;
+
+    const primaryName = fromMember?.displayName || storedName || (uid ? '1 member' : 'Unassigned');
+    const name = extraCount > 0 ? `${primaryName.split(' ')[0]} +${extraCount}` : primaryName;
+    const code = (fromMember?.employeeCode || storedCode || '').toUpperCase();
+    return { name, code, isBroadcast: false };
+  }
+
   function assigneeSummary(task: Task): string {
-    if (task.broadcastAll) return 'All employees';
-    if (!task.assignedToUids || task.assignedToUids.length === 0) return 'Unassigned';
-    const first = memberByUid.get(task.assignedToUids[0]);
-    if (task.assignedToUids.length === 1) return first?.displayName || '1 member';
-    return `${first?.displayName.split(' ')[0] || 'Member'} +${task.assignedToUids.length - 1}`;
+    const info = resolveCurrentAssignee(task);
+    if (info.isBroadcast) return 'All employees';
+    if (info.code) return `${info.name} · ${info.code}`;
+    return info.name;
   }
 
   function priorityTone(priority: Task['priority']): string {
@@ -101,6 +178,42 @@ export function TasksView({
     if (task.status === 'completed') return 'text-[#16A34A] dark:text-[#4ADE80]';
     if (task.status === 'in_review') return 'text-[#D97706] dark:text-[#FBBF24]';
     return 'ink-muted';
+  }
+
+  function openReassignModal(task: Task) {
+    setReassignTarget(task);
+    setProposedEmpCode('');
+    setReassignNote('');
+    setReassignError('');
+  }
+
+  const reassignCurrent = reassignTarget ? resolveCurrentAssignee(reassignTarget) : null;
+  const cleanProposed = proposedEmpCode.trim().toUpperCase();
+  const matchedProposedMember = cleanProposed
+    ? activeMembers.find((m) => (m.employeeCode || '').trim().toUpperCase() === cleanProposed) || null
+    : null;
+
+  async function handleReassignSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!reassignTarget || !reassignCurrent) return;
+    setReassignError('');
+    setReassignSubmitting(true);
+    try {
+      await onRequestReassign({
+        sourceTask: reassignTarget,
+        currentEmployeeCode: reassignCurrent.code,
+        currentAssigneeName: reassignCurrent.name,
+        proposedEmployeeCode: proposedEmpCode,
+        note: reassignNote,
+      });
+      setReassignTarget(null);
+      setProposedEmpCode('');
+      setReassignNote('');
+    } catch (err) {
+      setReassignError(err instanceof Error ? err.message : 'Unable to submit reassign request.');
+    } finally {
+      setReassignSubmitting(false);
+    }
   }
 
   async function handleManagerSubmit(e: React.FormEvent) {
@@ -128,35 +241,41 @@ export function TasksView({
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-[-0.025em]">Tasks</h1>
+          <h1 className="text-[22px] font-semibold tracking-[-0.025em]">
+            {isOversightMode ? 'Team Tasks / Oversight' : isManager ? 'My Tasks' : 'Tasks'}
+          </h1>
           <p className="text-[13px] ink-muted mt-0.5 font-mono tabular-nums">
-            {filtered.length} shown · {visibleTasks.length} total
+            {isOversightMode
+              ? `${filtered.length} owner-issued task${filtered.length === 1 ? '' : 's'} tracked live`
+              : `${filtered.length} shown · ${baseTasks.length} total`}
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="inline-flex items-center p-0.5 rounded-md subtle-bg border line-border">
-            <button
-              type="button"
-              onClick={() => setViewMode('list')}
-              aria-label="List view"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium transition-colors ${
-                viewMode === 'list' ? 'surface-bg ink-primary shadow-[0_1px_2px_rgba(0,0,0,0.06)]' : 'ink-muted'
-              }`}
-            >
-              <List className="w-3.5 h-3.5" /> List
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('board')}
-              aria-label="Board view"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium transition-colors ${
-                viewMode === 'board' ? 'surface-bg ink-primary shadow-[0_1px_2px_rgba(0,0,0,0.06)]' : 'ink-muted'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" /> Board
-            </button>
-          </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          {!isOversightMode && (
+            <div className="inline-flex items-center p-0.5 rounded-md subtle-bg border line-border">
+              <button
+                type="button"
+                onClick={() => setViewMode('list')}
+                aria-label="List view"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium transition-colors ${
+                  viewMode === 'list' ? 'surface-bg ink-primary shadow-[0_1px_2px_rgba(0,0,0,0.06)]' : 'ink-muted'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" /> List
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('board')}
+                aria-label="Board view"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium transition-colors ${
+                  viewMode === 'board' ? 'surface-bg ink-primary shadow-[0_1px_2px_rgba(0,0,0,0.06)]' : 'ink-muted'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" /> Board
+              </button>
+            </div>
+          )}
 
           {isOwner && (
             <button
@@ -170,8 +289,55 @@ export function TasksView({
         </div>
       </div>
 
-      {/* Manager Delegation Gate */}
+      {/* Manager View Switcher: Team Tasks / Oversight | My Tasks */}
       {isManager && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="inline-flex items-center p-0.5 rounded-md subtle-bg border line-border self-start">
+            <button
+              type="button"
+              onClick={() => setManagerScope('oversight')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-[12px] font-medium transition-colors ${
+                managerScope === 'oversight'
+                  ? 'surface-bg ink-primary shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                  : 'ink-muted hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Team Tasks / Oversight</span>
+              <span className="font-mono text-[10px] tabular-nums opacity-75 ml-0.5">
+                {oversightTasks.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setManagerScope('my_tasks')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-[12px] font-medium transition-colors ${
+                managerScope === 'my_tasks'
+                  ? 'surface-bg ink-primary shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                  : 'ink-muted hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span>My Tasks</span>
+              <span className="font-mono text-[10px] tabular-nums opacity-75 ml-0.5">
+                {myVisibleTasks.length}
+              </span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setDelegateOpen((o) => !o)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md btn-secondary text-[12px] font-medium self-start sm:self-auto"
+          >
+            <Send className="w-3.5 h-3.5 ink-muted" />
+            <span>Delegate by Task ID</span>
+            {delegateOpen ? <ChevronUp className="w-3.5 h-3.5 ink-muted" /> : <ChevronDown className="w-3.5 h-3.5 ink-muted" />}
+          </button>
+        </div>
+      )}
+
+      {/* Collapsible Manager Delegation Gate */}
+      {isManager && delegateOpen && (
         <div className="rounded-lg surface-bg border line-border p-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3.5">
             <div>
@@ -181,7 +347,7 @@ export function TasksView({
               </p>
             </div>
             <span className="font-mono text-[11px] text-[#D97706] dark:text-[#FBBF24] shrink-0">
-              pending_owner_approval
+              Needs owner approval
             </span>
           </div>
 
@@ -219,10 +385,12 @@ export function TasksView({
 
           {myRequests.length > 0 && (
             <div className="mt-4 pt-3 border-t line-border space-y-1.5">
-              {myRequests.slice(0, 3).map((req) => (
+              {myRequests.slice(0, 4).map((req) => (
                 <div key={req.id} className="flex items-center justify-between text-[12px] font-mono tabular-nums">
                   <span className="truncate ink-muted">
-                    {req.taskCode} → {req.broadcastAll ? 'All employees' : req.targetEmployeeCode}
+                    {req.assignmentType === 'reassign_request'
+                      ? `Reassign ${req.taskCode}: ${req.currentEmployeeCode} → ${req.proposedEmployeeCode}`
+                      : `${req.taskCode} → ${req.broadcastAll ? 'All employees' : req.targetEmployeeCode}`}
                   </span>
                   <span
                     className={
@@ -233,7 +401,11 @@ export function TasksView({
                           : 'text-[#16A34A] dark:text-[#4ADE80]'
                     }
                   >
-                    {statusLabel(req.status)}
+                    {req.status === 'pending_owner_approval'
+                      ? 'Pending approval'
+                      : req.status === 'rejected'
+                        ? 'Rejected'
+                        : 'Approved'}
                   </span>
                 </div>
               ))}
@@ -250,7 +422,7 @@ export function TasksView({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search tasks or TSK-ID..."
+            placeholder={isOversightMode ? 'Search TSK-ID, task, or EMP-ID...' : 'Search tasks or TSK-ID...'}
             className="w-full pl-9 pr-3 py-1.5 rounded-md ui-input text-[13px]"
           />
         </div>
@@ -283,7 +455,113 @@ export function TasksView({
       </div>
 
       {/* Content */}
-      {viewMode === 'list' ? (
+      {isOversightMode ? (
+        /* Manager Mandatory Oversight Feed */
+        <div className="rounded-lg surface-bg border line-border overflow-hidden">
+          {filtered.length === 0 ? (
+            <div className="p-10 text-center text-[13px] ink-muted">
+              No owner-issued tasks match this filter yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[13px]">
+                <thead>
+                  <tr className="border-b line-border subtle-bg text-[11px] font-medium ink-muted">
+                    <th className="px-4 py-2.5 font-medium">Task ID</th>
+                    <th className="px-4 py-2.5 font-medium">Task</th>
+                    <th className="px-4 py-2.5 font-medium">Sent by Owner</th>
+                    <th className="px-4 py-2.5 font-medium">Current Assignee</th>
+                    <th className="px-4 py-2.5 font-medium">Status &amp; Progress</th>
+                    <th className="px-4 py-2.5 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y line-border">
+                  {filtered.map((task) => {
+                    const overdue = isTaskOverdue(task);
+                    const assignee = resolveCurrentAssignee(task);
+                    const hasPendingReassign = pendingReassignTaskIds.has(task.id);
+                    return (
+                      <tr
+                        key={task.id}
+                        onClick={() => onSelectTask(task)}
+                        className="hover:bg-[var(--bg-subtle)]/70 cursor-pointer transition-colors"
+                      >
+                        <td className="px-4 py-3 font-mono text-[11px] ink-muted tabular-nums whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onCopyCode(task.taskCode);
+                            }}
+                            className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                          >
+                            <span>{task.taskCode}</span>
+                            <Copy className="w-2.5 h-2.5 opacity-55" />
+                          </button>
+                        </td>
+                        <td className="px-4 py-3 max-w-[260px]">
+                          <p className="font-medium truncate">{task.title}</p>
+                          <p className={`text-[11px] font-mono ${priorityTone(task.priority)}`}>
+                            {task.priority} · Due {formatShortDate(task.deadline)}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3 font-mono text-[11.5px] ink-muted tabular-nums whitespace-nowrap">
+                          {formatTimestamp(task.createdAt)}
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <p className="text-[12.5px] font-medium ink-primary leading-tight">
+                            {assignee.name}
+                          </p>
+                          {!assignee.isBroadcast && assignee.code && (
+                            <p className="font-mono text-[11px] ink-muted tabular-nums mt-0.5">
+                              {assignee.code}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <div className="flex items-center gap-2">
+                            <span className={`text-[12px] font-medium ${statusTone(task)}`}>
+                              {overdue ? 'Overdue' : statusLabel(task.status)}
+                            </span>
+                            <span className="font-mono text-[11px] ink-muted tabular-nums">
+                              {task.progress || 0}%
+                            </span>
+                          </div>
+                          <div className="mt-1.5 w-24 h-1 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${
+                                task.status === 'completed'
+                                  ? 'bg-[#16A34A] dark:bg-[#4ADE80]'
+                                  : overdue
+                                    ? 'bg-[#DC2626] dark:bg-[#F87171]'
+                                    : 'bg-[#111111] dark:bg-[#EDEDEB]'
+                              }`}
+                              style={{ width: `${Math.min(100, Math.max(0, task.progress || 0))}%` }}
+                            />
+                          </div>
+                        </td>
+                        <td
+                          className="px-4 py-3 text-right whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openReassignModal(task)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md btn-secondary text-[11.5px] font-medium"
+                          >
+                            <ArrowRightLeft className="w-3 h-3 ink-muted" />
+                            <span>{hasPendingReassign ? 'Pending reassign' : 'Request Reassign'}</span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : viewMode === 'list' ? (
         <div className="rounded-lg surface-bg border line-border overflow-hidden">
           {filtered.length === 0 ? (
             <div className="p-10 text-center text-[13px] ink-muted">
@@ -332,7 +610,10 @@ export function TasksView({
                           {assigneeSummary(task)}
                         </td>
                         <td className={`px-4 py-3 text-[12px] font-medium whitespace-nowrap ${statusTone(task)}`}>
-                          {overdue ? 'Overdue' : statusLabel(task.status)}
+                          {overdue ? 'Overdue' : statusLabel(task.status)}{' '}
+                          <span className="font-mono text-[11px] ink-muted tabular-nums ml-1">
+                            {task.progress || 0}%
+                          </span>
                         </td>
                         <td className="px-4 py-3 font-mono text-[12px] ink-muted tabular-nums text-right whitespace-nowrap">
                           {formatShortDate(task.deadline)}
@@ -372,7 +653,7 @@ export function TasksView({
                       </div>
                       <p className="text-[13px] font-medium leading-snug line-clamp-2">{task.title}</p>
                       <div className="flex items-center justify-between text-[11px] ink-muted pt-1">
-                        <span className="truncate max-w-[120px]">{assigneeSummary(task)}</span>
+                        <span className="truncate max-w-[140px]">{assigneeSummary(task)}</span>
                         <span className="font-mono tabular-nums flex items-center gap-1.5">
                           {task.rating ? (
                             <span className="inline-flex items-center gap-0.5 text-[#D97706] dark:text-[#FBBF24]">
@@ -389,6 +670,158 @@ export function TasksView({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Approval-Gated Reassign Request Modal */}
+      {reassignTarget && reassignCurrent && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setReassignTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl bg-white/95 dark:bg-[#161616]/95 backdrop-blur-2xl border line-border p-6 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-[16px] font-semibold tracking-[-0.02em]">Request Reassign</h2>
+                <p className="text-[12.5px] ink-muted mt-0.5">
+                  Requires Owner approval. The task stays with the current assignee until approved.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReassignTarget(null)}
+                aria-label="Close"
+                className="p-1 rounded ink-muted hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleReassignSubmit} className="space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium ink-muted mb-1">
+                    Task Code
+                  </label>
+                  <input
+                    readOnly
+                    value={reassignTarget.taskCode}
+                    className="w-full px-3 py-2 rounded-md ui-input font-mono text-[12px] opacity-80"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium ink-muted mb-1">
+                    Current Assignee
+                  </label>
+                  <input
+                    readOnly
+                    value={
+                      reassignCurrent.isBroadcast
+                        ? 'All employees (ALL)'
+                        : `${reassignCurrent.code || '—'} · ${reassignCurrent.name.split(' ')[0]}`
+                    }
+                    className="w-full px-3 py-2 rounded-md ui-input font-mono text-[12px] opacity-80"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-medium ink-muted mb-1">
+                  Proposed New Employee ID
+                </label>
+                <input
+                  required
+                  value={proposedEmpCode}
+                  onChange={(e) => {
+                    setProposedEmpCode(e.target.value.toUpperCase());
+                    setReassignError('');
+                  }}
+                  placeholder="EMP-XXXX"
+                  className="w-full px-3 py-2 rounded-md ui-input font-mono text-[12.5px] uppercase"
+                />
+                {cleanProposed && (
+                  matchedProposedMember ? (
+                    <p className="mt-1.5 text-[11.5px] text-[#16A34A] dark:text-[#4ADE80]">
+                      Proposing {matchedProposedMember.displayName} ({matchedProposedMember.employeeCode})
+                    </p>
+                  ) : (
+                    <p className="mt-1.5 text-[11.5px] text-[#DC2626] dark:text-[#F87171]">
+                      No active member found with ID {cleanProposed}
+                    </p>
+                  )
+                )}
+
+                {activeMembers.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 mt-2.5">
+                    {activeMembers
+                      .filter(
+                        (m) =>
+                          reassignCurrent.isBroadcast ||
+                          m.employeeCode.toUpperCase() !== reassignCurrent.code.toUpperCase(),
+                      )
+                      .map((m) => {
+                        const selected = cleanProposed === m.employeeCode.toUpperCase();
+                        return (
+                          <button
+                            key={m.uid}
+                            type="button"
+                            onClick={() => {
+                              setProposedEmpCode(m.employeeCode.toUpperCase());
+                              setReassignError('');
+                            }}
+                            className={`px-2 py-1 rounded-md border text-[11.5px] transition-colors ${
+                              selected
+                                ? 'border-[var(--text-primary)] subtle-bg ink-primary font-medium'
+                                : 'line-border ink-muted hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {m.displayName.split(' ')[0]}{' '}
+                            <span className="font-mono text-[10px] opacity-70">{m.employeeCode}</span>
+                          </button>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-medium ink-muted mb-1">
+                  Reason / note <span className="font-normal">(optional)</span>
+                </label>
+                <textarea
+                  rows={2}
+                  value={reassignNote}
+                  onChange={(e) => setReassignNote(e.target.value)}
+                  placeholder="Why should this task be reassigned?"
+                  className="w-full px-3 py-2 rounded-md ui-input text-[12.5px] leading-relaxed"
+                />
+              </div>
+
+              {reassignError && (
+                <p className="text-[12px] text-[#DC2626] dark:text-[#F87171]">{reassignError}</p>
+              )}
+
+              <div className="pt-1 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReassignTarget(null)}
+                  className="px-3.5 py-2 rounded-md btn-secondary text-[12.5px] font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={reassignSubmitting}
+                  className="px-4 py-2 rounded-md btn-primary text-[12.5px] font-medium disabled:opacity-50"
+                >
+                  {reassignSubmitting ? 'Submitting...' : 'Send for approval'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

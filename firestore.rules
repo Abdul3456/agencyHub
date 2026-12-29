@@ -161,7 +161,17 @@ service cloud.firestore {
 
     function isValidTask(data) {
       return data.keys().hasAll(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'assignmentType', 'broadcastAll', 'assignedToUids', 'createdByUid', 'createdByName', 'createdByRole', 'startDate', 'deadline', 'progress', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'approvalStatus', 'assignmentType', 'targetEmployeeCode', 'targetType', 'assignedTo', 'broadcastAll', 'assignedToUids', 'assignedToEmployeeCodes', 'createdByUid', 'createdByName', 'createdByRole', 'approvedByUid', 'approvedBy', 'approvedAt', 'startDate', 'deadline', 'progress', 'attachments', 'proofOfWork', 'rating', 'reviewNote', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status',
+          'approvalStatus', 'assignmentType', 'targetEmployeeCode', 'targetType', 'assignedTo',
+          'broadcastAll', 'assignedToUids', 'assignedToEmployeeCodes', 'assignedToNames',
+          'originalAssigneeUid', 'originalEmployeeCode', 'sourceTaskId',
+          'currentEmployeeCode', 'currentAssigneeName', 'proposedEmployeeCode',
+          'proposedAssigneeUid', 'proposedAssigneeName', 'reassignmentNote',
+          'createdByUid', 'createdByName', 'createdByRole', 'approvedByUid', 'approvedBy',
+          'approvedAt', 'startDate', 'deadline', 'progress', 'attachments', 'proofOfWork',
+          'rating', 'reviewNote', 'createdAt', 'updatedAt'
+        ])
         && isValidId(data.id)
         && isValidId(data.businessId)
         && data.taskCode is string && data.taskCode.size() >= 3 && data.taskCode.size() <= 24
@@ -170,7 +180,7 @@ service cloud.firestore {
         && data.priority in ['Low', 'Medium', 'High', 'Urgent']
         && data.status in ['todo', 'pending', 'in_progress', 'in_review', 'completed', 'overdue', 'pending_owner_approval', 'rejected']
         && (!('approvalStatus' in data) || data.approvalStatus in ['approved', 'pending_owner_approval', 'rejected', 'none'])
-        && data.assignmentType in ['owner_direct', 'manager_request_specific', 'manager_request_all']
+        && data.assignmentType in ['owner_direct', 'manager_request_specific', 'manager_request_all', 'reassign_request']
         && isOptionalString(data, 'targetEmployeeCode', 24)
         && (!('targetType' in data) || data.targetType in ['single', 'all'])
         && isOptionalString(data, 'assignedTo', 128)
@@ -179,6 +189,17 @@ service cloud.firestore {
         && (data.assignedToUids.size() == 0 || data.assignedToUids[0] is string)
         && isBoundedList(data, 'assignedToEmployeeCodes', 50)
         && (!('assignedToEmployeeCodes' in data) || data.assignedToEmployeeCodes.size() == 0 || data.assignedToEmployeeCodes[0] is string)
+        && isBoundedList(data, 'assignedToNames', 50)
+        && (!('assignedToNames' in data) || data.assignedToNames.size() == 0 || data.assignedToNames[0] is string)
+        && isOptionalString(data, 'originalAssigneeUid', 128)
+        && isOptionalString(data, 'originalEmployeeCode', 24)
+        && isOptionalString(data, 'sourceTaskId', 128)
+        && isOptionalString(data, 'currentEmployeeCode', 24)
+        && isOptionalString(data, 'currentAssigneeName', 120)
+        && isOptionalString(data, 'proposedEmployeeCode', 24)
+        && isOptionalString(data, 'proposedAssigneeUid', 128)
+        && isOptionalString(data, 'proposedAssigneeName', 120)
+        && isOptionalString(data, 'reassignmentNote', 1000)
         && isValidId(data.createdByUid)
         && data.createdByName is string && data.createdByName.size() <= 120
         && isValidRole(data.createdByRole)
@@ -414,7 +435,7 @@ service cloud.firestore {
             (memberRole(businessId) == 'manager'
               && incoming().createdByRole == 'manager'
               && incoming().status == 'pending_owner_approval'
-              && incoming().assignmentType in ['manager_request_specific', 'manager_request_all'])
+              && incoming().assignmentType in ['manager_request_specific', 'manager_request_all', 'reassign_request'])
           );
         allow update: if isVerified() && isValidId(businessId) && isValidId(taskId)
           && isBusinessMember(businessId)
@@ -427,9 +448,13 @@ service cloud.firestore {
           && (
             (isBusinessOwner(businessId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'description', 'priority', 'status', 'approvalStatus', 'assignedToUids',
-              'assignedToEmployeeCodes', 'assignedTo', 'targetType', 'targetEmployeeCode',
-              'broadcastAll', 'approvedByUid', 'approvedBy', 'approvedAt', 'startDate', 'deadline',
-              'progress', 'attachments', 'proofOfWork', 'rating', 'reviewNote', 'updatedAt'
+              'assignedToEmployeeCodes', 'assignedToNames', 'assignedTo', 'targetType',
+              'targetEmployeeCode', 'originalAssigneeUid', 'originalEmployeeCode',
+              'sourceTaskId', 'currentEmployeeCode', 'currentAssigneeName',
+              'proposedEmployeeCode', 'proposedAssigneeUid', 'proposedAssigneeName',
+              'reassignmentNote', 'broadcastAll', 'approvedByUid', 'approvedBy',
+              'approvedAt', 'startDate', 'deadline', 'progress', 'attachments',
+              'proofOfWork', 'rating', 'reviewNote', 'updatedAt'
             ])) ||
             ((request.auth.uid in existing().assignedToUids
                 || ('assignedTo' in existing() && existing().assignedTo == request.auth.uid)

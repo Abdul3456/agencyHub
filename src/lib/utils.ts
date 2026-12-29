@@ -110,7 +110,18 @@ export function isTaskDueToday(task: Task): boolean {
   }
 }
 
+export function isOversightTask(task: Task): boolean {
+  return (
+    task.assignmentType === 'owner_direct' &&
+    task.status !== 'pending_owner_approval' &&
+    task.status !== 'rejected'
+  );
+}
+
 export function isTaskVisibleToMember(task: Task, member: Member): boolean {
+  if (task.assignmentType === 'reassign_request') {
+    return false;
+  }
   if (task.status === 'pending_owner_approval' || task.status === 'rejected') {
     return false;
   }

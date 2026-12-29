@@ -33,11 +33,12 @@ export function OverviewView({
 
   const ownerStats = useMemo(() => {
     const activeTeam = members.filter((m) => m.status !== 'removed').length;
-    const openTasks = tasks.filter((t) =>
+    const workTasks = tasks.filter((t) => t.assignmentType !== 'reassign_request');
+    const openTasks = workTasks.filter((t) =>
       ['todo', 'pending', 'in_progress', 'in_review', 'overdue'].includes(t.status),
     ).length;
     const pendingApprovals = tasks.filter((t) => t.status === 'pending_owner_approval').length;
-    const overdue = tasks.filter((t) => isTaskOverdue(t) || t.status === 'overdue').length;
+    const overdue = workTasks.filter((t) => isTaskOverdue(t) || t.status === 'overdue').length;
     return { activeTeam, openTasks, pendingApprovals, overdue };
   }, [members, tasks]);
 
@@ -215,7 +216,9 @@ export function OverviewView({
                       <span className="font-medium truncate">{task.title}</span>
                     </div>
                     <p className="text-[12px] ink-muted mt-0.5 truncate">
-                      {task.createdByName} → {task.broadcastAll ? 'All employees' : task.targetEmployeeCode}
+                      {task.assignmentType === 'reassign_request'
+                        ? `${task.createdByName} · Reassign ${task.currentEmployeeCode} → ${task.proposedEmployeeCode}`
+                        : `${task.createdByName} → ${task.broadcastAll ? 'All employees' : task.targetEmployeeCode}`}
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">

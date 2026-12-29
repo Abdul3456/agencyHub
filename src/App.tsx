@@ -39,6 +39,7 @@ import {
   markNotificationRead,
   regenerateInviteCode,
   removeMember,
+  submitManagerReassignRequest,
   submitManagerTaskAssignment,
   updateBusinessDetails,
   updateMemberMeta,
@@ -844,11 +845,11 @@ function MeridianApp() {
                 try {
                   const res = await decideApproval(business.id, task, currentMember, decision, '');
                   pushToast({
-                    title:
-                      decision === 'approve'
-                        ? `${task.taskCode} approved and delivered to ${res.deliveredLabel}`
-                        : `${task.taskCode} rejected`,
-                    description: decision === 'reject' ? 'Manager notified' : undefined,
+                    title: res.toastTitle,
+                    description:
+                      decision === 'reject' && task.assignmentType !== 'reassign_request'
+                        ? 'Manager notified'
+                        : undefined,
                     tone: decision === 'approve' ? 'success' : 'default',
                   });
                 } catch (err) {
@@ -948,6 +949,19 @@ function MeridianApp() {
                   tone: 'success',
                 });
               }}
+              onRequestReassign={async (payload) => {
+                const req = await submitManagerReassignRequest(
+                  business.id,
+                  currentMember,
+                  payload,
+                  members,
+                );
+                pushToast({
+                  title: 'Reassign request sent',
+                  description: `${req.taskCode}: ${req.currentEmployeeCode} → ${req.proposedEmployeeCode} (awaiting Owner approval)`,
+                  tone: 'success',
+                });
+              }}
               onCopyCode={(code) => copyText(code, 'Task ID')}
             />
           )}
@@ -959,11 +973,11 @@ function MeridianApp() {
                 try {
                   const res = await decideApproval(business.id, task, currentMember, decision, note);
                   pushToast({
-                    title:
-                      decision === 'approve'
-                        ? `${task.taskCode} approved and delivered to ${res.deliveredLabel}`
-                        : `${task.taskCode} rejected`,
-                    description: decision === 'reject' ? 'Manager notified' : undefined,
+                    title: res.toastTitle,
+                    description:
+                      decision === 'reject' && task.assignmentType !== 'reassign_request'
+                        ? 'Manager notified'
+                        : undefined,
                     tone: decision === 'approve' ? 'success' : 'default',
                   });
                 } catch (err) {

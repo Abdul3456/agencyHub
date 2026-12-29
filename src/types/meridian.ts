@@ -17,7 +17,8 @@ export type ApprovalStatus = 'approved' | 'pending_owner_approval' | 'rejected' 
 export type AssignmentType =
   | 'owner_direct'
   | 'manager_request_specific'
-  | 'manager_request_all';
+  | 'manager_request_all'
+  | 'reassign_request';
 
 export type WorkspaceTab =
   | 'overview'
@@ -108,6 +109,16 @@ export interface Task {
   broadcastAll: boolean;
   assignedToUids: string[];
   assignedToEmployeeCodes?: string[];
+  assignedToNames?: string[];
+  originalAssigneeUid?: string;
+  originalEmployeeCode?: string;
+  sourceTaskId?: string;
+  currentEmployeeCode?: string;
+  currentAssigneeName?: string;
+  proposedEmployeeCode?: string;
+  proposedAssigneeUid?: string;
+  proposedAssigneeName?: string;
+  reassignmentNote?: string;
   createdByUid: string;
   createdByName: string;
   createdByRole: UserRole;

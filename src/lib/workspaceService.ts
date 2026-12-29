@@ -606,21 +606,40 @@ export async function createOwnerTask(
   const cleanEmpCode = (payload.targetEmployeeCode || '').trim().toUpperCase().slice(0, 24);
   const isBroadcast = Boolean(payload.broadcastAll);
 
-  // Resolve employee codes for matching reliability
+  // Resolve employee codes & names for reliable tracking and oversight
   let resolvedCodes: string[] = [];
+  let resolvedNames: string[] = [];
+  let allMembers: Member[] = [];
+  try {
+    const mSnap = await getDocs(query(collection(db, `businesses/${businessId}/members`), limit(100)));
+    allMembers = mSnap.docs.map((d) => d.data() as Member).filter((m) => m.status !== 'removed');
+  } catch {
+    allMembers = [];
+  }
+
+  const matchedMembers = allMembers.filter((m) => payload.assignedToUids.includes(m.uid));
   if (cleanEmpCode) {
     resolvedCodes = [cleanEmpCode];
-  } else if (!isBroadcast && payload.assignedToUids.length > 0) {
-    try {
-      const mSnap = await getDocs(query(collection(db, `businesses/${businessId}/members`), limit(100)));
-      resolvedCodes = mSnap.docs
-        .map((d) => d.data() as Member)
-        .filter((m) => payload.assignedToUids.includes(m.uid) && m.employeeCode)
-        .map((m) => m.employeeCode.trim().toUpperCase());
-    } catch {
-      resolvedCodes = [];
+    const byCode = allMembers.find(
+      (m) => (m.employeeCode || '').trim().toUpperCase() === cleanEmpCode,
+    );
+    if (byCode) {
+      resolvedNames = [byCode.displayName];
+    } else if (matchedMembers.length > 0) {
+      resolvedNames = matchedMembers.map((m) => m.displayName);
     }
+  } else if (isBroadcast) {
+    resolvedCodes = [];
+    resolvedNames = ['All employees'];
+  } else if (matchedMembers.length > 0) {
+    resolvedCodes = matchedMembers
+      .map((m) => (m.employeeCode || '').trim().toUpperCase())
+      .filter(Boolean);
+    resolvedNames = matchedMembers.map((m) => m.displayName);
   }
+
+  const primaryAssigneeUid = !isBroadcast && payload.assignedToUids.length > 0 ? payload.assignedToUids[0] : '';
+  const primaryEmployeeCode = !isBroadcast && resolvedCodes.length > 0 ? resolvedCodes[0] : cleanEmpCode;
 
   const assignedToValue = isBroadcast
     ? 'ALL'
@@ -644,6 +663,9 @@ export async function createOwnerTask(
     broadcastAll: isBroadcast,
     assignedToUids: payload.assignedToUids.slice(0, 50),
     assignedToEmployeeCodes: resolvedCodes.slice(0, 50),
+    assignedToNames: resolvedNames.slice(0, 50),
+    originalAssigneeUid: primaryAssigneeUid,
+    originalEmployeeCode: primaryEmployeeCode,
     createdByUid: owner.uid,
     createdByName: owner.displayName,
     createdByRole: 'owner' as UserRole,
@@ -797,13 +819,330 @@ export async function submitManagerTaskAssignment(
   };
 }
 
+/**
+ * Approval-gated reassignment request from Manager Oversight view.
+ * Does NOT modify the source task until Owner explicitly clicks APPROVE.
+ */
+export async function submitManagerReassignRequest(
+  businessId: string,
+  manager: Member,
+  payload: {
+    sourceTask: Task;
+    currentEmployeeCode: string;
+    currentAssigneeName: string;
+    proposedEmployeeCode: string;
+    note?: string;
+  },
+  members: Member[],
+): Promise<Task> {
+  const cleanProposedCode = payload.proposedEmployeeCode.trim().toUpperCase();
+  if (!cleanProposedCode) {
+    throw new Error('Enter the proposed new Employee ID (e.g. EMP-104).');
+  }
+
+  const activeMembers = members.filter((m) => m.status !== 'removed' && m.role !== 'owner');
+  const targetMember = activeMembers.find(
+    (m) => (m.employeeCode || '').trim().toUpperCase() === cleanProposedCode,
+  );
+  if (!targetMember) {
+    throw new Error(`No active team member found with ID ${cleanProposedCode}.`);
+  }
+
+  const cleanCurrentCode = (payload.currentEmployeeCode || '').trim().toUpperCase();
+  if (
+    !payload.sourceTask.broadcastAll &&
+    cleanCurrentCode &&
+    cleanProposedCode === cleanCurrentCode
+  ) {
+    throw new Error(`${payload.sourceTask.taskCode} is already assigned to ${cleanCurrentCode}.`);
+  }
+
+  const id = generateDocId('rsg');
+  const cleanTaskCode = payload.sourceTask.taskCode.trim().toUpperCase();
+  const cleanNote = (payload.note || '').trim().slice(0, 1000);
+
+  const reqData = {
+    id,
+    businessId,
+    taskCode: cleanTaskCode,
+    title: payload.sourceTask.title.slice(0, 200),
+    description: (cleanNote || `Request to move ${cleanTaskCode} from ${cleanCurrentCode || 'All employees'} to ${cleanProposedCode} (${targetMember.displayName}).`).slice(0, 10000),
+    priority: payload.sourceTask.priority,
+    status: 'pending_owner_approval' as TaskStatus,
+    approvalStatus: 'pending_owner_approval' as const,
+    assignmentType: 'reassign_request' as const,
+    targetEmployeeCode: cleanProposedCode,
+    targetType: 'single' as const,
+    assignedTo: targetMember.uid,
+    broadcastAll: false,
+    assignedToUids: [targetMember.uid],
+    assignedToEmployeeCodes: [cleanProposedCode],
+    assignedToNames: [targetMember.displayName],
+    originalAssigneeUid: payload.sourceTask.originalAssigneeUid || (payload.sourceTask.assignedToUids?.[0] || ''),
+    originalEmployeeCode: payload.sourceTask.originalEmployeeCode || cleanCurrentCode,
+    sourceTaskId: payload.sourceTask.id,
+    currentEmployeeCode: cleanCurrentCode || 'ALL',
+    currentAssigneeName: (payload.currentAssigneeName || 'All employees').slice(0, 120),
+    proposedEmployeeCode: cleanProposedCode,
+    proposedAssigneeUid: targetMember.uid,
+    proposedAssigneeName: targetMember.displayName.slice(0, 120),
+    reassignmentNote: cleanNote,
+    createdByUid: manager.uid,
+    createdByName: manager.displayName,
+    createdByRole: 'manager' as UserRole,
+    approvedByUid: '',
+    startDate: payload.sourceTask.startDate || todayIso(),
+    deadline: payload.sourceTask.deadline || plusDaysIso(3),
+    progress: payload.sourceTask.progress || 0,
+    attachments: [],
+    proofOfWork: [],
+    rating: 0,
+    reviewNote: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, `businesses/${businessId}/tasks`, id), reqData);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `businesses/${businessId}/tasks/${id}`);
+  }
+
+  await logActivity(businessId, {
+    uid: manager.uid,
+    name: manager.displayName,
+    role: 'manager',
+    action: 'Reassignment requested',
+    detail: `Requested moving ${cleanTaskCode} from ${cleanCurrentCode || 'ALL'} to ${cleanProposedCode} (${targetMember.displayName})`,
+    targetType: 'approval',
+  });
+
+  const owner = members.find((m) => m.role === 'owner');
+  if (owner) {
+    await createNotification(
+      businessId,
+      owner.uid,
+      `Reassign request · ${cleanTaskCode}`,
+      `${manager.displayName} wants to move ${cleanTaskCode} from ${cleanCurrentCode || 'All'} to ${cleanProposedCode}`,
+      'approval',
+    );
+  }
+
+  return {
+    ...reqData,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 export async function decideApproval(
   businessId: string,
   task: Task,
   owner: Member,
   decision: 'approve' | 'reject',
   reviewNote = '',
-): Promise<{ deliveredLabel: string; resolvedUids: string[]; resolvedCodes: string[] }> {
+): Promise<{
+  deliveredLabel: string;
+  resolvedUids: string[];
+  resolvedCodes: string[];
+  toastTitle: string;
+}> {
+  const cleanTaskCode = (task.taskCode || '').trim().toUpperCase();
+
+  // --- Dedicated strict Approve vs Reject flow for Manager Reassign Requests ---
+  if (task.assignmentType === 'reassign_request') {
+    const fromCode = (
+      task.currentEmployeeCode ||
+      task.originalEmployeeCode ||
+      'original assignee'
+    ).trim().toUpperCase();
+    const proposedCode = (
+      task.proposedEmployeeCode ||
+      task.targetEmployeeCode ||
+      ''
+    ).trim().toUpperCase();
+
+    if (decision === 'reject') {
+      try {
+        await updateDoc(doc(db, `businesses/${businessId}/tasks`, task.id), {
+          status: 'rejected',
+          approvalStatus: 'rejected',
+          approvedByUid: owner.uid,
+          approvedBy: owner.uid,
+          reviewNote: reviewNote.slice(0, 1000),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `businesses/${businessId}/tasks/${task.id}`);
+      }
+
+      await logActivity(businessId, {
+        uid: owner.uid,
+        name: owner.displayName,
+        role: 'owner',
+        action: 'Reassign rejected',
+        detail: `Rejected reassign request for ${cleanTaskCode} — remains with ${fromCode}`,
+        targetType: 'approval',
+      });
+
+      await createNotification(
+        businessId,
+        task.createdByUid,
+        `${cleanTaskCode} reassign rejected`,
+        reviewNote || `${cleanTaskCode} remains with ${fromCode}.`,
+        'approval',
+      );
+
+      return {
+        deliveredLabel: fromCode,
+        resolvedUids: [],
+        resolvedCodes: [],
+        toastTitle: `Reassign request rejected — ${cleanTaskCode} remains with ${fromCode}`,
+      };
+    }
+
+    // APPROVE reassign_request: resolve live target employee & canonical source task
+    if (!proposedCode) {
+      throw new Error(`Missing proposed Employee ID on reassign request for ${cleanTaskCode}.`);
+    }
+
+    const membersSnap = await getDocs(
+      query(collection(db, `businesses/${businessId}/members`), limit(200)),
+    );
+    const activeMembers = membersSnap.docs
+      .map((d) => d.data() as Member)
+      .filter((m) => m.status !== 'removed');
+
+    const newEmployee = activeMembers.find(
+      (m) => (m.employeeCode || '').trim().toUpperCase() === proposedCode,
+    );
+    if (!newEmployee) {
+      throw new Error(`No active member found with Employee ID ${proposedCode}.`);
+    }
+
+    // Locate canonical source task by sourceTaskId first, falling back to owner_direct match by taskCode
+    let sourceDocId = task.sourceTaskId || '';
+    let sourceTaskData: Task | null = null;
+    if (sourceDocId) {
+      const snap = await getDoc(doc(db, `businesses/${businessId}/tasks`, sourceDocId));
+      if (snap.exists()) {
+        sourceTaskData = snap.data() as Task;
+      } else {
+        sourceDocId = '';
+      }
+    }
+    if (!sourceDocId) {
+      const tasksSnap = await getDocs(
+        query(collection(db, `businesses/${businessId}/tasks`), limit(200)),
+      );
+      const found = tasksSnap.docs.find((d) => {
+        const data = d.data() as Task;
+        return (
+          data.assignmentType === 'owner_direct' &&
+          (data.taskCode || '').trim().toUpperCase() === cleanTaskCode
+        );
+      });
+      if (!found) {
+        throw new Error(`Original task ${cleanTaskCode} could not be found.`);
+      }
+      sourceDocId = found.id;
+      sourceTaskData = found.data() as Task;
+    }
+
+    const newEmpCode = (newEmployee.employeeCode || proposedCode).trim().toUpperCase();
+    const prevUids = sourceTaskData?.assignedToUids || [];
+    const displayFromCode =
+      fromCode ||
+      sourceTaskData?.assignedToEmployeeCodes?.[0] ||
+      sourceTaskData?.originalEmployeeCode ||
+      'unassigned';
+
+    // Atomically REPLACE assignee fields on the canonical task (never append with arrayUnion)
+    try {
+      const batch = writeBatch(db);
+      const requestRef = doc(db, `businesses/${businessId}/tasks`, task.id);
+      batch.update(requestRef, {
+        status: 'completed',
+        approvalStatus: 'approved',
+        approvedAt: serverTimestamp(),
+        approvedBy: owner.uid,
+        approvedByUid: owner.uid,
+        reviewNote: reviewNote.slice(0, 1000),
+        updatedAt: serverTimestamp(),
+      });
+
+      const sourceUpdate: Record<string, unknown> = {
+        assignedToUids: [newEmployee.uid],
+        assignedToEmployeeCodes: [newEmpCode],
+        assignedToNames: [newEmployee.displayName],
+        assignedTo: newEmployee.uid,
+        targetEmployeeCode: newEmpCode,
+        targetType: 'single',
+        broadcastAll: false,
+        approvalStatus: 'approved',
+        approvedAt: serverTimestamp(),
+        approvedBy: owner.uid,
+        approvedByUid: owner.uid,
+        updatedAt: serverTimestamp(),
+      };
+      // Preserve original owner-assigned fields if missing on a legacy task
+      if (!sourceTaskData?.originalAssigneeUid && prevUids.length > 0) {
+        sourceUpdate.originalAssigneeUid = prevUids[0];
+      }
+      if (!sourceTaskData?.originalEmployeeCode && displayFromCode && displayFromCode !== 'ALL') {
+        sourceUpdate.originalEmployeeCode = displayFromCode;
+      }
+
+      batch.update(doc(db, `businesses/${businessId}/tasks`, sourceDocId), sourceUpdate);
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `businesses/${businessId}/tasks/${sourceDocId}`);
+    }
+
+    await logActivity(businessId, {
+      uid: owner.uid,
+      name: owner.displayName,
+      role: 'owner',
+      action: 'task_reassigned',
+      detail: `${cleanTaskCode} moved from ${displayFromCode} to ${newEmpCode} (${newEmployee.displayName})`,
+      targetType: 'approval',
+    });
+
+    await createNotification(
+      businessId,
+      newEmployee.uid,
+      `Assigned ${cleanTaskCode}`,
+      `${task.title} has been reassigned to you.`,
+      'task',
+    );
+    for (const oldUid of prevUids) {
+      if (oldUid && oldUid !== newEmployee.uid) {
+        await createNotification(
+          businessId,
+          oldUid,
+          `${cleanTaskCode} reassigned`,
+          `Task was moved to ${newEmpCode} by the Owner.`,
+          'task',
+        );
+      }
+    }
+    await createNotification(
+      businessId,
+      task.createdByUid,
+      `${cleanTaskCode} reassignment approved`,
+      reviewNote || `Moved from ${displayFromCode} to ${newEmpCode}.`,
+      'approval',
+    );
+
+    return {
+      deliveredLabel: newEmpCode,
+      resolvedUids: [newEmployee.uid],
+      resolvedCodes: [newEmpCode],
+      toastTitle: `${cleanTaskCode} moved from ${displayFromCode} to ${newEmpCode}`,
+    };
+  }
+
+  // --- Standard Manager Delegation Request flow ---
   if (decision === 'reject') {
     try {
       await updateDoc(doc(db, `businesses/${businessId}/tasks`, task.id), {
@@ -835,11 +1174,15 @@ export async function decideApproval(
       'approval',
     );
 
-    return { deliveredLabel: 'rejected', resolvedUids: [], resolvedCodes: [] };
+    return {
+      deliveredLabel: 'rejected',
+      resolvedUids: [],
+      resolvedCodes: [],
+      toastTitle: `${cleanTaskCode} rejected`,
+    };
   }
 
   // 1. Find matching task(s) in businesses/{businessId}/tasks by taskCode (trimmed, case-insensitive)
-  const cleanTaskCode = (task.taskCode || '').trim().toUpperCase();
   const tasksSnap = await getDocs(
     query(collection(db, `businesses/${businessId}/tasks`), limit(200)),
   );
@@ -885,6 +1228,7 @@ export async function decideApproval(
     .map((m) => (m.employeeCode || '').trim().toUpperCase())
     .filter(Boolean)
     .slice(0, 50);
+  const resolvedNames = targetMembers.map((m) => m.displayName).slice(0, 50);
   const isSingle = resolvedUids.length === 1;
   const assignedToValue = isSingle ? resolvedUids[0] : 'ALL';
   const targetTypeValue = isSingle ? 'single' : 'all';
@@ -900,6 +1244,7 @@ export async function decideApproval(
       status: 'pending',
       assignedToUids: arrayUnion(...resolvedUids),
       assignedToEmployeeCodes: arrayUnion(...resolvedCodes),
+      assignedToNames: arrayUnion(...resolvedNames),
       assignedTo: assignedToValue,
       targetType: targetTypeValue,
       broadcastAll: !isSingle,
@@ -918,6 +1263,7 @@ export async function decideApproval(
           approvalStatus: 'approved',
           assignedToUids: arrayUnion(...resolvedUids),
           assignedToEmployeeCodes: arrayUnion(...resolvedCodes),
+          assignedToNames: arrayUnion(...resolvedNames),
           assignedTo: assignedToValue,
           targetType: targetTypeValue,
           broadcastAll: !isSingle,
@@ -977,7 +1323,12 @@ export async function decideApproval(
     'approval',
   );
 
-  return { deliveredLabel, resolvedUids, resolvedCodes };
+  return {
+    deliveredLabel,
+    resolvedUids,
+    resolvedCodes,
+    toastTitle: `${cleanTaskCode} approved and delivered to ${deliveredLabel}`,
+  };
 }
 
 export async function updateTaskProgress(
