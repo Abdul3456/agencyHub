@@ -47,7 +47,7 @@ import {
   requestTaskReassignment,
   resolveReassignmentRequest,
 } from './services/taskRouting';
-import { buildInviteUrl, formatTimestamp, roleLabel } from './lib/utils';
+import { buildInviteUrl, extractErrorMessage, formatTimestamp, roleLabel } from './lib/utils';
 import { AvatarCircle } from './components/AvatarCircle';
 import { CommandPalette } from './components/CommandPalette';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -333,7 +333,14 @@ function MeridianApp() {
       (snap) => {
         setTasks(snap.docs.map((d) => d.data() as Task));
       },
-      (err) => console.error('Tasks listener error:', err),
+      (err) => {
+        console.error('Tasks listener error:', err);
+        pushToast({
+          title: 'Could not load tasks',
+          description: extractErrorMessage(err, 'Check workspace permissions and refresh.'),
+          tone: 'error',
+        });
+      },
     );
 
     const unsubNotifs = onSnapshot(
@@ -1192,14 +1199,15 @@ function MeridianApp() {
           targetEmployeeCode?: string;
           attachments: TaskAttachment[];
         }) => {
-          const created = await createOwnerTask(business.id, currentMember, payload);
+          const created = await createOwnerTask(business.id, currentMember, payload, members);
           pushToast({
             title: `Task ${created.taskCode} issued`,
-            description: created.broadcastAll
-              ? 'Broadcast to all employees'
-              : created.targetEmployeeCode
-                ? `Assigned to ${created.targetEmployeeCode}`
-                : created.title,
+            description:
+              created.targetType === 'all' || created.broadcastAll
+                ? 'Broadcast to All Employees'
+                : created.assignedToName
+                  ? `Assigned to ${created.assignedToName}${created.assignedToEmpCode ? ` (${created.assignedToEmpCode})` : ''}`
+                  : created.title,
             tone: 'success',
           });
         }}

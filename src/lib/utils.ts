@@ -46,13 +46,62 @@ export function getInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-export function formatShortDate(value?: string): string {
+export function formatShortDate(value?: string | null): string {
   if (!value) return '—';
   try {
     return format(parseISO(value), 'MMM d');
   } catch {
     return value;
   }
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== 'object') return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Recursively strips any `undefined` object properties before writing to Firestore.
+ * Firestore throws synchronously if any field value is `undefined`.
+ * Leaves Date, Timestamp, and FieldValue sentinels (e.g. serverTimestamp) untouched.
+ */
+export function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (val === undefined) continue;
+    if (Array.isArray(val)) {
+      out[key] = val.map((item) => {
+        if (isPlainObject(item)) {
+          return stripUndefined(item);
+        }
+        return item === undefined ? null : item;
+      });
+    } else if (isPlainObject(val)) {
+      out[key] = stripUndefined(val);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts a clear, user-readable message from standard Errors or JSON-encoded FirestoreErrorInfo.
+ */
+export function extractErrorMessage(err: unknown, fallback = 'Please try again.'): string {
+  if (err instanceof Error) {
+    try {
+      const parsed = JSON.parse(err.message) as { error?: string };
+      if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+    } catch {
+      // plain error message
+    }
+    return err.message || fallback;
+  }
+  return typeof err === 'string' && err.trim() ? err.trim() : fallback;
 }
 
 export function formatTimestamp(value: unknown): string {
@@ -142,12 +191,18 @@ export function isTaskVisibleToMember(task: Task, member: Member): boolean {
     return true;
   }
 
-  // Primary message-inbox rule: assignedToUid is the single source of truth
+  // Primary message-inbox rule: assignedToUid OR assignedToEmpCode OR broadcast targetType === 'all'
+  const memberCode = (member.employeeCode || '').trim().toUpperCase();
+  const taskEmpCode = (task.assignedToEmpCode || '').trim().toUpperCase();
+
   if ('assignedToUid' in task && task.assignedToUid !== undefined) {
     if (task.assignedToUid === member.uid) {
       return true;
     }
-    if (task.targetType === 'all' && member.role === 'employee') {
+    if (memberCode && taskEmpCode && taskEmpCode !== 'ALL' && taskEmpCode === memberCode) {
+      return true;
+    }
+    if ((task.targetType === 'all' || taskEmpCode === 'ALL') && member.role === 'employee') {
       return true;
     }
     return false;
@@ -155,12 +210,14 @@ export function isTaskVisibleToMember(task: Task, member: Member): boolean {
 
   // Legacy fallback only for tasks created before assignedToUid was introduced
   const directUid = task.assignedTo === member.uid;
+  const directCode = Boolean(memberCode && taskEmpCode && taskEmpCode !== 'ALL' && taskEmpCode === memberCode);
   const isBroadcast =
     task.targetType === 'all' ||
+    taskEmpCode === 'ALL' ||
     task.assignedTo === 'ALL' ||
     task.broadcastAll === true;
 
-  if (directUid) {
+  if (directUid || directCode) {
     return true;
   }
   if (isBroadcast && member.role === 'employee') {

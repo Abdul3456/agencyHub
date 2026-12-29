@@ -22,6 +22,7 @@ import {
   isTaskVisibleToMember,
   statusLabel,
 } from '../lib/utils';
+import { AvatarCircle } from './AvatarCircle';
 import type { Member, ReassignRequest, Task, TaskStatus } from '../types/meridian';
 
 interface TasksViewProps {
@@ -151,34 +152,84 @@ export function TasksView({
     [tasks, currentMember.uid],
   );
 
-  function resolveCurrentAssignee(task: Task): { uid: string | null; name: string; code: string; isBroadcast: boolean } {
-    if (task.targetType === 'all' || task.assignedToRole === 'all' || task.broadcastAll || task.assignedTo === 'ALL') {
-      return { uid: null, name: 'All employees', code: 'ALL', isBroadcast: true };
+  function resolveCurrentAssignee(task: Task): {
+    uid: string | null;
+    name: string;
+    code: string;
+    avatar: string;
+    isBroadcast: boolean;
+  } {
+    const cleanCode = (task.assignedToEmpCode || '').trim().toUpperCase();
+    if (
+      task.targetType === 'all' ||
+      task.assignedToRole === 'all' ||
+      cleanCode === 'ALL' ||
+      task.broadcastAll ||
+      task.assignedTo === 'ALL'
+    ) {
+      return { uid: null, name: 'All Employees', code: 'ALL', avatar: '', isBroadcast: true };
     }
-    // Message-inbox single source of truth: assignedToUid / assignedToEmpCode first
+    // Message-inbox single source of truth: assignedToUid / assignedToEmpCode / assignedToName / assignedToAvatar first
     const uid =
       (task.assignedToUid !== undefined ? task.assignedToUid : null) ||
       (task.assignedTo && task.assignedTo !== 'ALL' ? task.assignedTo : null) ||
       task.assignedToUids?.[0] ||
       null;
     const fromMember = uid ? memberByUid.get(uid) : undefined;
-    const storedName = task.assignedToNames?.[0];
+    const storedName = task.assignedToName || task.assignedToNames?.[0];
     const storedCode =
-      (task.assignedToEmpCode !== undefined ? task.assignedToEmpCode : null) ||
+      (cleanCode && cleanCode !== 'ALL' ? cleanCode : '') ||
       task.assignedToEmployeeCodes?.[0] ||
       task.targetEmployeeCode ||
       '';
     const name = fromMember?.displayName || storedName || (uid ? '1 member' : 'Unassigned');
     const code = (fromMember?.employeeCode || storedCode || '').toUpperCase();
-    return { uid, name, code, isBroadcast: false };
+    const avatar = fromMember?.photoURL || task.assignedToAvatar || '';
+    return { uid, name, code, avatar, isBroadcast: false };
   }
 
   function assigneeSummary(task: Task): string {
     const info = resolveCurrentAssignee(task);
-    if (info.isBroadcast) return 'All employees';
+    if (info.isBroadcast) return 'All Employees';
     if (info.code) return `${info.name} · ${info.code}`;
     return info.name;
   }
+
+  const oversightGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        name: string;
+        code: string;
+        avatar: string;
+        isBroadcast: boolean;
+        tasks: Task[];
+      }
+    >();
+    filtered.forEach((task) => {
+      const info = resolveCurrentAssignee(task);
+      const key = info.isBroadcast ? '__ALL__' : (info.uid || info.code || '__UNASSIGNED__');
+      const existing = map.get(key);
+      if (existing) {
+        existing.tasks.push(task);
+      } else {
+        map.set(key, {
+          key,
+          name: info.name,
+          code: info.code,
+          avatar: info.avatar,
+          isBroadcast: info.isBroadcast,
+          tasks: [task],
+        });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.isBroadcast && !b.isBroadcast) return 1;
+      if (!a.isBroadcast && b.isBroadcast) return -1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [filtered, memberByUid]);
 
   function priorityTone(priority: Task['priority']): string {
     if (priority === 'Urgent') return 'text-[#DC2626] dark:text-[#F87171]';
@@ -470,111 +521,131 @@ export function TasksView({
 
       {/* Content */}
       {isOversightMode ? (
-        /* Manager Mandatory Oversight Feed */
-        <div className="rounded-lg surface-bg border line-border overflow-hidden">
-          {filtered.length === 0 ? (
-            <div className="p-10 text-center text-[13px] ink-muted">
-              No owner-issued tasks match this filter yet.
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-[13px]">
-                <thead>
-                  <tr className="border-b line-border subtle-bg text-[11px] font-medium ink-muted">
-                    <th className="px-4 py-2.5 font-medium">Task ID</th>
-                    <th className="px-4 py-2.5 font-medium">Task</th>
-                    <th className="px-4 py-2.5 font-medium">Sent by Owner</th>
-                    <th className="px-4 py-2.5 font-medium">Current Assignee</th>
-                    <th className="px-4 py-2.5 font-medium">Status &amp; Progress</th>
-                    <th className="px-4 py-2.5 font-medium text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y line-border">
-                  {filtered.map((task) => {
-                    const overdue = isTaskOverdue(task);
-                    const assignee = resolveCurrentAssignee(task);
-                    const hasPendingReassign = pendingReassignTaskIds.has(task.id);
-                    return (
-                      <tr
-                        key={task.id}
-                        onClick={() => onSelectTask(task)}
-                        className="hover:bg-[var(--bg-subtle)]/70 cursor-pointer transition-colors"
-                      >
-                        <td className="px-4 py-3 font-mono text-[11px] ink-muted tabular-nums whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onCopyCode(task.taskCode);
-                            }}
-                            className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
-                          >
-                            <span>{task.taskCode}</span>
-                            <Copy className="w-2.5 h-2.5 opacity-55" />
-                          </button>
-                        </td>
-                        <td className="px-4 py-3 max-w-[260px]">
-                          <p className="font-medium truncate">{task.title}</p>
-                          <p className={`text-[11px] font-mono ${priorityTone(task.priority)}`}>
-                            {task.priority} · Due {formatShortDate(task.deadline)}
-                          </p>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-[11.5px] ink-muted tabular-nums whitespace-nowrap">
-                          {formatTimestamp(task.createdAt)}
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap">
-                          <p className="text-[12.5px] font-medium ink-primary leading-tight">
-                            {assignee.name}
-                          </p>
-                          {!assignee.isBroadcast && assignee.code && (
-                            <p className="font-mono text-[11px] ink-muted tabular-nums mt-0.5">
-                              {assignee.code}
-                            </p>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap">
-                          <div className="flex items-center gap-2">
-                            <span className={`text-[12px] font-medium ${statusTone(task)}`}>
-                              {overdue ? 'Overdue' : statusLabel(task.status)}
-                            </span>
-                            <span className="font-mono text-[11px] ink-muted tabular-nums">
-                              {task.progress || 0}%
-                            </span>
-                          </div>
-                          <div className="mt-1.5 w-24 h-1 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
-                            <div
-                              className={`h-full rounded-full transition-all ${
-                                task.status === 'completed'
-                                  ? 'bg-[#16A34A] dark:bg-[#4ADE80]'
-                                  : overdue
-                                    ? 'bg-[#DC2626] dark:bg-[#F87171]'
-                                    : 'bg-[#111111] dark:bg-[#EDEDEB]'
-                              }`}
-                              style={{ width: `${Math.min(100, Math.max(0, task.progress || 0))}%` }}
-                            />
-                          </div>
-                        </td>
-                        <td
-                          className="px-4 py-3 text-right whitespace-nowrap"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => openReassignModal(task)}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md btn-secondary text-[11.5px] font-medium"
-                          >
-                            <ArrowRightLeft className="w-3 h-3 ink-muted" />
-                            <span>{hasPendingReassign ? 'Pending reassign' : 'Request Reassign'}</span>
-                          </button>
-                        </td>
+        /* Manager Mandatory Oversight Feed — Grouped by Employee Profile */
+        filtered.length === 0 ? (
+          <div className="rounded-lg surface-bg border line-border p-10 text-center text-[13px] ink-muted">
+            No owner-issued tasks match this filter yet.
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {oversightGroups.map((group) => (
+              <div
+                key={group.key}
+                className="rounded-lg surface-bg border line-border overflow-hidden"
+              >
+                {/* Employee Profile Group Header */}
+                <div className="px-4 py-3 border-b line-border subtle-bg flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <AvatarCircle
+                      src={group.isBroadcast ? undefined : group.avatar}
+                      name={group.isBroadcast ? 'AE' : group.name}
+                      size="sm"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-[13.5px] font-semibold ink-primary truncate leading-tight">
+                        {group.name}
+                      </p>
+                      <p className="font-mono text-[11px] ink-muted tabular-nums mt-0.5">
+                        {group.isBroadcast ? 'Broadcast · ALL' : group.code || 'Unassigned'}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="font-mono text-[11px] ink-muted tabular-nums shrink-0">
+                    {group.tasks.length} task{group.tasks.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                {/* Tasks under this Employee */}
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[13px]">
+                    <thead>
+                      <tr className="border-b line-border text-[11px] font-medium ink-muted">
+                        <th className="px-4 py-2 font-medium">Task ID</th>
+                        <th className="px-4 py-2 font-medium">Task</th>
+                        <th className="px-4 py-2 font-medium">Assigned</th>
+                        <th className="px-4 py-2 font-medium">Status &amp; Progress</th>
+                        <th className="px-4 py-2 font-medium text-right">Action</th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
+                    </thead>
+                    <tbody className="divide-y line-border">
+                      {group.tasks.map((task) => {
+                        const overdue = isTaskOverdue(task);
+                        const hasPendingReassign = pendingReassignTaskIds.has(task.id);
+                        const pct = Math.min(100, Math.max(0, task.progress || 0));
+                        const left = 100 - pct;
+                        return (
+                          <tr
+                            key={task.id}
+                            onClick={() => onSelectTask(task)}
+                            className="hover:bg-[var(--bg-subtle)]/70 cursor-pointer transition-colors"
+                          >
+                            <td className="px-4 py-3 font-mono text-[11px] ink-muted tabular-nums whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onCopyCode(task.taskCode);
+                                }}
+                                className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                              >
+                                <span>{task.taskCode}</span>
+                                <Copy className="w-2.5 h-2.5 opacity-55" />
+                              </button>
+                            </td>
+                            <td className="px-4 py-3 max-w-[280px]">
+                              <p className="font-medium truncate">{task.title}</p>
+                              <p className={`text-[11px] font-mono ${priorityTone(task.priority)}`}>
+                                {task.priority} · Due {formatShortDate(task.deadline)}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-[11.5px] ink-muted tabular-nums whitespace-nowrap">
+                              {formatTimestamp(task.createdAt)}
+                            </td>
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              <div className="flex items-center gap-2">
+                                <span className={`text-[12px] font-medium ${statusTone(task)}`}>
+                                  {overdue ? 'Overdue' : statusLabel(task.status)}
+                                </span>
+                                <span className="font-mono text-[11px] ink-muted tabular-nums">
+                                  {pct}% done · {left}% left
+                                </span>
+                              </div>
+                              <div className="mt-1.5 w-32 h-1 rounded-full bg-black/[0.08] dark:bg-white/[0.1] overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${
+                                    task.status === 'completed'
+                                      ? 'bg-[#16A34A] dark:bg-[#4ADE80]'
+                                      : overdue
+                                        ? 'bg-[#DC2626] dark:bg-[#F87171]'
+                                        : 'bg-[#111111] dark:bg-[#EDEDEB]'
+                                  }`}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </td>
+                            <td
+                              className="px-4 py-3 text-right whitespace-nowrap"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => openReassignModal(task)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md btn-secondary text-[11.5px] font-medium"
+                              >
+                                <ArrowRightLeft className="w-3 h-3 ink-muted" />
+                                <span>{hasPendingReassign ? 'Pending reassign' : 'Request Reassign'}</span>
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
+          </div>
+        )
       ) : viewMode === 'list' ? (
         <div className="rounded-lg surface-bg border line-border overflow-hidden">
           {filtered.length === 0 ? (

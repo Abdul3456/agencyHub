@@ -61,7 +61,14 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  console.error('Firestore Error:', {
+    path,
+    operation: operationType,
+    authUid: auth.currentUser?.uid ?? null,
+    emailVerified: auth.currentUser?.emailVerified ?? null,
+    error: errInfo.error,
+    raw: error,
+  });
   throw new Error(JSON.stringify(errInfo));
 }
 

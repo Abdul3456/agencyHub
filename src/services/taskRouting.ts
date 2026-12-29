@@ -10,7 +10,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { generateDocId } from '../lib/utils';
+import { generateDocId, stripUndefined } from '../lib/utils';
 import type { Member, ReassignRequest, Task } from '../types/meridian';
 
 function normalizeCode(raw: string): string {
@@ -66,7 +66,9 @@ export async function assignTaskByEmpCode(
   if (!cleanCode) {
     const broadcastUpdate: Record<string, unknown> = {
       assignedToUid: null,
-      assignedToEmpCode: null,
+      assignedToEmpCode: 'ALL',
+      assignedToName: 'All Employees',
+      assignedToAvatar: null,
       assignedToRole: 'all',
       targetType: 'all',
       broadcastAll: true,
@@ -74,7 +76,7 @@ export async function assignTaskByEmpCode(
       targetEmployeeCode: '',
       assignedToUids: [],
       assignedToEmployeeCodes: [],
-      assignedToNames: ['All employees'],
+      assignedToNames: ['All Employees'],
       lastApprovedByUid: actorUid,
       approvedByUid: actorUid,
       approvedBy: actorUid,
@@ -83,11 +85,11 @@ export async function assignTaskByEmpCode(
     };
     if (options?.setOriginal) {
       broadcastUpdate.originalAssigneeUid = null;
-      broadcastUpdate.originalAssigneeEmpCode = null;
+      broadcastUpdate.originalAssigneeEmpCode = 'ALL';
       broadcastUpdate.originalEmployeeCode = '';
     }
     try {
-      await updateDoc(taskRef, broadcastUpdate);
+      await updateDoc(taskRef, stripUndefined(broadcastUpdate));
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `businesses/${businessId}/tasks/${taskId}`);
     }
@@ -103,6 +105,8 @@ export async function assignTaskByEmpCode(
   const singleUpdate: Record<string, unknown> = {
     assignedToUid: targetMember.uid,
     assignedToEmpCode: normalizedEmpCode,
+    assignedToName: (targetMember.displayName || 'Team Member').slice(0, 120),
+    assignedToAvatar: targetMember.photoURL || null,
     assignedToRole: targetMember.role,
     targetType: 'single',
     broadcastAll: false,
@@ -110,7 +114,7 @@ export async function assignTaskByEmpCode(
     targetEmployeeCode: normalizedEmpCode,
     assignedToUids: [targetMember.uid],
     assignedToEmployeeCodes: [normalizedEmpCode],
-    assignedToNames: [targetMember.displayName],
+    assignedToNames: [(targetMember.displayName || 'Team Member').slice(0, 120)],
     lastApprovedByUid: actorUid,
     approvedByUid: actorUid,
     approvedBy: actorUid,
@@ -124,7 +128,7 @@ export async function assignTaskByEmpCode(
   }
 
   try {
-    await updateDoc(taskRef, singleUpdate);
+    await updateDoc(taskRef, stripUndefined(singleUpdate));
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `businesses/${businessId}/tasks/${taskId}`);
   }
@@ -402,6 +406,8 @@ export async function resolveReassignmentRequest(
       const taskUpdate: Record<string, unknown> = {
         assignedToUid: targetMember.uid,
         assignedToEmpCode: normalizedTargetCode,
+        assignedToName: (targetMember.displayName || 'Team Member').slice(0, 120),
+        assignedToAvatar: targetMember.photoURL || null,
         assignedToRole: targetMember.role,
         targetType: 'single',
         broadcastAll: false,
@@ -409,7 +415,7 @@ export async function resolveReassignmentRequest(
         targetEmployeeCode: normalizedTargetCode,
         assignedToUids: [targetMember.uid],
         assignedToEmployeeCodes: [normalizedTargetCode],
-        assignedToNames: [targetMember.displayName],
+        assignedToNames: [(targetMember.displayName || 'Team Member').slice(0, 120)],
         reassignedAt: serverTimestamp(),
         lastApprovedByUid: ownerUid,
         approvedByUid: ownerUid,
@@ -426,7 +432,7 @@ export async function resolveReassignmentRequest(
         taskUpdate.originalAssigneeEmpCode = fromEmpCode;
       }
 
-      tx.update(taskRef, taskUpdate);
+      tx.update(taskRef, stripUndefined(taskUpdate));
       tx.update(reqRef, {
         status: 'approved',
         toUid: targetMember.uid,

@@ -160,11 +160,11 @@ service cloud.firestore {
     }
 
     function isValidTask(data) {
-      return data.keys().hasAll(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'assignmentType', 'broadcastAll', 'assignedToUids', 'createdByUid', 'createdByName', 'createdByRole', 'startDate', 'deadline', 'progress', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'assignmentType', 'broadcastAll', 'assignedToUids', 'createdByUid', 'createdByName', 'createdByRole', 'startDate', 'progress', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status',
           'approvalStatus', 'assignmentType', 'targetEmployeeCode', 'targetType', 'assignedTo',
-          'assignedToUid', 'assignedToEmpCode', 'assignedToRole',
+          'assignedToUid', 'assignedToEmpCode', 'assignedToName', 'assignedToAvatar', 'assignedToRole',
           'broadcastAll', 'assignedToUids', 'assignedToEmployeeCodes', 'assignedToNames',
           'originalAssigneeUid', 'originalAssigneeEmpCode', 'originalEmployeeCode',
           'reassignedAt', 'lastApprovedByUid', 'sourceTaskId',
@@ -188,6 +188,8 @@ service cloud.firestore {
         && isOptionalString(data, 'assignedTo', 128)
         && isOptionalString(data, 'assignedToUid', 128)
         && isOptionalString(data, 'assignedToEmpCode', 24)
+        && isOptionalString(data, 'assignedToName', 120)
+        && isOptionalString(data, 'assignedToAvatar', 1000)
         && (!('assignedToRole' in data) || data.assignedToRole in ['owner', 'manager', 'employee', 'all'])
         && data.broadcastAll is bool
         && data.assignedToUids is list && data.assignedToUids.size() <= 50
@@ -215,7 +217,7 @@ service cloud.firestore {
         && isOptionalString(data, 'approvedBy', 128)
         && (!('approvedAt' in data) || data.approvedAt == null || data.approvedAt is timestamp)
         && data.startDate is string && data.startDate.size() <= 40
-        && data.deadline is string && data.deadline.size() <= 40
+        && isOptionalString(data, 'deadline', 40)
         && data.progress is number && data.progress >= 0 && data.progress <= 100
         && isBoundedList(data, 'attachments', 20)
         && isBoundedList(data, 'proofOfWork', 20)
@@ -457,11 +459,7 @@ service cloud.firestore {
       // --- 3b. Tasks & Strict Owner-Governed Approval Gate ---
       match /tasks/{taskId} {
         allow get: if isSignedIn() && isValidId(businessId) && isValidId(taskId) && isBusinessMember(businessId);
-        allow list: if isSignedIn() && isBusinessMember(businessId) && (
-          isBusinessOwner(businessId) ||
-          memberRole(businessId) == 'manager' ||
-          resource.data.status != 'pending_owner_approval'
-        );
+        allow list: if isSignedIn() && isBusinessMember(businessId);
         allow create: if isVerified() && isValidId(businessId) && isValidId(taskId)
           && isBusinessMember(businessId)
           && isValidTask(incoming())
@@ -489,7 +487,7 @@ service cloud.firestore {
             (isBusinessOwner(businessId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'description', 'priority', 'status', 'approvalStatus', 'assignedToUids',
               'assignedToEmployeeCodes', 'assignedToNames', 'assignedTo',
-              'assignedToUid', 'assignedToEmpCode', 'assignedToRole',
+              'assignedToUid', 'assignedToEmpCode', 'assignedToName', 'assignedToAvatar', 'assignedToRole',
               'targetType', 'targetEmployeeCode',
               'originalAssigneeUid', 'originalAssigneeEmpCode', 'originalEmployeeCode',
               'reassignedAt', 'lastApprovedByUid',
@@ -500,6 +498,11 @@ service cloud.firestore {
               'proofOfWork', 'rating', 'reviewNote', 'updatedAt'
             ])) ||
             ((('assignedToUid' in existing() && existing().assignedToUid == request.auth.uid)
+                || ('assignedToEmpCode' in existing()
+                  && existing().assignedToEmpCode is string
+                  && existing().assignedToEmpCode != ''
+                  && exists(memberPath(businessId, request.auth.uid))
+                  && existing().assignedToEmpCode == get(memberPath(businessId, request.auth.uid)).data.employeeCode)
                 || (!('assignedToUid' in existing()) && (request.auth.uid in existing().assignedToUids
                   || ('assignedTo' in existing() && existing().assignedTo == request.auth.uid)))
                 || ('targetType' in existing() && existing().targetType == 'all')

@@ -21,6 +21,7 @@ import {
   uploadProofFile,
 } from '../lib/workspaceService';
 import {
+  extractErrorMessage,
   formatShortDate,
   formatTimestamp,
   isTaskVisibleToMember,
@@ -207,6 +208,11 @@ export function TaskDrawer({
         attachments,
       });
       onClose();
+    } catch (err) {
+      console.error('Task creation failed:', err);
+      const msg = extractErrorMessage(err, 'Could not save task. Please try again.');
+      setDispatchError(msg);
+      onToast({ title: 'Could not save task', description: msg, tone: 'error' });
     } finally {
       setCreating(false);
     }
@@ -214,47 +220,111 @@ export function TaskDrawer({
 
   async function handleStartTask() {
     if (!task) return;
-    await updateTaskProgress(businessId, task, currentMember, {
-      status: 'in_progress',
-      progress: Math.max(task.progress, 15),
-    });
-    setProgress(Math.max(task.progress, 15));
-    onToast({ title: `${task.taskCode} started`, tone: 'success' });
+    try {
+      await updateTaskProgress(
+        businessId,
+        task,
+        currentMember,
+        {
+          status: 'in_progress',
+          progress: Math.max(task.progress, 15),
+        },
+        members,
+      );
+      setProgress(Math.max(task.progress, 15));
+      onToast({ title: `${task.taskCode} started`, tone: 'success' });
+    } catch (err) {
+      console.error('Start task failed:', err);
+      onToast({
+        title: 'Could not start task',
+        description: extractErrorMessage(err),
+        tone: 'error',
+      });
+    }
   }
 
   async function handleSaveProgress() {
     if (!task) return;
-    await updateTaskProgress(businessId, task, currentMember, {
-      progress,
-      status:
-        progress >= 100
-          ? 'in_review'
-          : task.status === 'todo' || task.status === 'pending'
-            ? 'in_progress'
-            : task.status,
-    });
-    onToast({ title: 'Progress updated', description: `${progress}%`, tone: 'success' });
+    try {
+      await updateTaskProgress(
+        businessId,
+        task,
+        currentMember,
+        {
+          progress,
+          status:
+            progress >= 100
+              ? 'in_review'
+              : task.status === 'todo' || task.status === 'pending'
+                ? 'in_progress'
+                : task.status,
+        },
+        members,
+      );
+      onToast({
+        title: 'Progress updated',
+        description: `${progress}% done · ${Math.max(0, 100 - progress)}% remaining`,
+        tone: 'success',
+      });
+    } catch (err) {
+      console.error('Save progress failed:', err);
+      onToast({
+        title: 'Could not update progress',
+        description: extractErrorMessage(err),
+        tone: 'error',
+      });
+    }
   }
 
   async function handleSubmitForReview() {
     if (!task) return;
-    await updateTaskProgress(businessId, task, currentMember, {
-      status: 'in_review',
-      progress: 100,
-    });
-    setProgress(100);
-    onToast({ title: `${task.taskCode} submitted for review`, tone: 'success' });
+    try {
+      await updateTaskProgress(
+        businessId,
+        task,
+        currentMember,
+        {
+          status: 'in_review',
+          progress: 100,
+        },
+        members,
+      );
+      setProgress(100);
+      onToast({ title: `${task.taskCode} submitted for review`, tone: 'success' });
+    } catch (err) {
+      console.error('Submit for review failed:', err);
+      onToast({
+        title: 'Could not submit for review',
+        description: extractErrorMessage(err),
+        tone: 'error',
+      });
+    }
   }
 
   async function handleOwnerComplete() {
     if (!task) return;
-    await updateTaskProgress(businessId, task, currentMember, {
-      status: 'completed',
-      progress: 100,
-      rating: rating || 5,
-      reviewNote,
-    });
-    onToast({ title: `${task.taskCode} completed`, description: `Rated ${rating || 5}/5`, tone: 'success' });
+    try {
+      await updateTaskProgress(
+        businessId,
+        task,
+        currentMember,
+        {
+          status: 'completed',
+          progress: 100,
+          rating: rating || 5,
+          reviewNote,
+        },
+        members,
+      );
+      onToast({ title: `${task.taskCode} completed`, description: `Rated ${rating || 5}/5`, tone: 'success' });
+    } catch (err) {
+      console.error('Complete task failed:', err);
+      onToast({
+        title: 'Could not complete task',
+        description: extractErrorMessage(err),
+        tone: 'error',
+      });
+    }
   }
 
   async function handleUploadFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -273,9 +343,15 @@ export function TaskDrawer({
         uploadedBy: currentMember.displayName,
         uploadedAt: new Date().toISOString(),
       };
-      await updateTaskProgress(businessId, task, currentMember, {
-        proofOfWork: [...(task.proofOfWork || []), entry],
-      });
+      await updateTaskProgress(
+        businessId,
+        task,
+        currentMember,
+        {
+          proofOfWork: [...(task.proofOfWork || []), entry],
+        },
+        members,
+      );
       setProofNote('');
       onToast({ title: 'Proof uploaded', description: file.name, tone: 'success' });
     } catch {
@@ -296,12 +372,27 @@ export function TaskDrawer({
       uploadedBy: currentMember.displayName,
       uploadedAt: new Date().toISOString(),
     };
-    await updateTaskProgress(businessId, task, currentMember, {
-      proofOfWork: [...(task.proofOfWork || []), entry],
-    });
-    setProofLink('');
-    setProofNote('');
-    onToast({ title: 'Proof link attached', tone: 'success' });
+    try {
+      await updateTaskProgress(
+        businessId,
+        task,
+        currentMember,
+        {
+          proofOfWork: [...(task.proofOfWork || []), entry],
+        },
+        members,
+      );
+      setProofLink('');
+      setProofNote('');
+      onToast({ title: 'Proof link attached', tone: 'success' });
+    } catch (err) {
+      console.error('Add proof link failed:', err);
+      onToast({
+        title: 'Could not attach link',
+        description: extractErrorMessage(err),
+        tone: 'error',
+      });
+    }
   }
 
   async function toggleVoiceRecord() {
@@ -323,19 +414,25 @@ export function TaskDrawer({
         const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
         try {
           const uploaded = await uploadProofFile(businessId, task.id, blob, `voice_${Date.now()}.webm`);
-          await updateTaskProgress(businessId, task, currentMember, {
-            proofOfWork: [
-              ...(task.proofOfWork || []),
-              {
-                id: `pow_${Date.now()}`,
-                name: 'Voice proof note',
-                url: uploaded.url,
-                type: 'voice',
-                uploadedBy: currentMember.displayName,
-                uploadedAt: new Date().toISOString(),
-              },
-            ],
-          });
+          await updateTaskProgress(
+            businessId,
+            task,
+            currentMember,
+            {
+              proofOfWork: [
+                ...(task.proofOfWork || []),
+                {
+                  id: `pow_${Date.now()}`,
+                  name: 'Voice proof note',
+                  url: uploaded.url,
+                  type: 'voice',
+                  uploadedBy: currentMember.displayName,
+                  uploadedAt: new Date().toISOString(),
+                },
+              ],
+            },
+            members,
+          );
           onToast({ title: 'Voice note attached', tone: 'success' });
         } catch {
           onToast({ title: 'Voice upload requires Storage rules', tone: 'warning' });
@@ -578,10 +675,10 @@ export function TaskDrawer({
               <span>Due {formatShortDate(task.deadline)}</span>
               <span>·</span>
               <span>
-                {task.targetType === 'all' || task.broadcastAll
-                  ? 'All employees'
-                  : task.assignedToNames?.[0]
-                    ? `${task.assignedToNames[0]}${(task.assignedToEmpCode || task.assignedToEmployeeCodes?.[0]) ? ` (${task.assignedToEmpCode || task.assignedToEmployeeCodes?.[0]})` : ''}`
+                {task.targetType === 'all' || task.broadcastAll || task.assignedToEmpCode === 'ALL'
+                  ? 'All Employees'
+                  : (task.assignedToName || task.assignedToNames?.[0])
+                    ? `${task.assignedToName || task.assignedToNames?.[0]}${(task.assignedToEmpCode || task.assignedToEmployeeCodes?.[0]) ? ` (${task.assignedToEmpCode || task.assignedToEmployeeCodes?.[0]})` : ''}`
                     : (task.assignedToEmpCode || `${task.assignedToUids.length} assigned`)}
               </span>
             </div>
@@ -631,7 +728,9 @@ export function TaskDrawer({
               <div className="pt-4 border-t line-border space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-[12px] font-medium ink-muted">Progress</span>
-                  <span className="font-mono text-[12px] font-semibold tabular-nums">{progress}%</span>
+                  <span className="font-mono text-[12px] font-semibold tabular-nums">
+                    {progress}% done · <span className="font-normal ink-muted">{Math.max(0, 100 - progress)}% left</span>
+                  </span>
                 </div>
                 <input
                   type="range"

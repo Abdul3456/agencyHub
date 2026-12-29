@@ -16,6 +16,7 @@ import {
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import type { User } from 'firebase/auth';
 import {
+  auth,
   db,
   handleFirestoreError,
   OperationType,
@@ -28,9 +29,9 @@ import {
   generateTaskCode,
   getDmChannelId,
   plusDaysIso,
+  stripUndefined,
   todayIso,
 } from './utils';
-import { assignTaskByEmpCode } from '../services/taskRouting';
 import type {
   ActivityLog,
   Business,
@@ -595,66 +596,208 @@ export async function createOwnerTask(
     description: string;
     priority: TaskPriority;
     startDate?: string;
-    deadline?: string;
+    deadline?: string | null;
     assignedToUids: string[];
     broadcastAll?: boolean;
     targetEmployeeCode?: string;
     attachments?: TaskAttachment[];
   },
+  members?: Member[],
 ): Promise<Task> {
   const id = generateDocId('tsk');
+  const taskPath = `businesses/${businessId}/tasks/${id}`;
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    console.error('[createOwnerTask] Unauthenticated write blocked:', {
+      path: taskPath,
+      operation: OperationType.CREATE,
+      authUid: null,
+      businessId,
+    });
+    throw new Error('You must be signed in to assign a task.');
+  }
+  const authUid = currentUser.uid;
+  const emailVerified = currentUser.emailVerified;
+
+  // Verify businessId matches an actual businesses/{id} document owned by auth.currentUser.uid
+  const businessPath = `businesses/${businessId}`;
+  let verifiedBusinessId = businessId;
+  let documentOwnerUid: string | null = null;
+  try {
+    const bizSnap = await getDoc(doc(db, 'businesses', businessId));
+    if (!bizSnap.exists()) {
+      console.error('[createOwnerTask] Business document not found:', {
+        path: businessPath,
+        operation: OperationType.GET,
+        authUid,
+        emailVerified,
+        businessId,
+      });
+      const ownedSnap = await getDocs(
+        query(collection(db, 'businesses'), where('ownerUid', '==', authUid), limit(20)),
+      );
+      const owned = ownedSnap.docs.map((d) => d.data() as Business);
+      if (owned.length > 0) {
+        console.error('[createOwnerTask] User owns different businessId:', {
+          passedBusinessId: businessId,
+          actualOwnedBusinessId: owned[0].id,
+          authUid,
+        });
+        throw new Error(
+          `Workspace mismatch: "${businessId}" was not found. Your owned workspace is "${owned[0].id}". Please sign out and sign back in.`,
+        );
+      }
+      throw new Error(`Workspace "${businessId}" could not be found.`);
+    }
+
+    documentOwnerUid = (bizSnap.data() as Business).ownerUid || null;
+    if (documentOwnerUid !== authUid) {
+      console.error('[createOwnerTask] Business ownerUid mismatch:', {
+        path: businessPath,
+        operation: OperationType.GET,
+        authUid,
+        emailVerified,
+        businessId,
+        documentOwnerUid,
+      });
+      const ownedSnap = await getDocs(
+        query(collection(db, 'businesses'), where('ownerUid', '==', authUid), limit(20)),
+      );
+      const owned = ownedSnap.docs.map((d) => d.data() as Business);
+      if (owned.length > 0) {
+        console.error('[createOwnerTask] Actual owned business found:', {
+          passedBusinessId: businessId,
+          actualOwnedBusinessId: owned[0].id,
+          documentOwnerUid,
+          authUid,
+        });
+        throw new Error(
+          `Permission denied: active workspace "${businessId}" is owned by "${documentOwnerUid}", not your account "${authUid}". Your owned workspace is "${owned[0].id}".`,
+        );
+      }
+      throw new Error(
+        `Permission denied: only the workspace owner (${documentOwnerUid}) can assign tasks directly.`,
+      );
+    }
+    verifiedBusinessId = bizSnap.id;
+  } catch (verifyErr) {
+    if (
+      verifyErr instanceof Error &&
+      (verifyErr.message.includes('Workspace') || verifyErr.message.includes('Permission denied'))
+    ) {
+      throw verifyErr;
+    }
+    console.error('[createOwnerTask] Failed to verify business ownership:', {
+      path: businessPath,
+      operation: OperationType.GET,
+      authUid,
+      emailVerified,
+      error: verifyErr,
+    });
+    handleFirestoreError(verifyErr, OperationType.GET, businessPath);
+  }
+
+  const verifiedTaskPath = `businesses/${verifiedBusinessId}/tasks/${id}`;
   const taskCode = generateTaskCode();
   const cleanEmpCode = (payload.targetEmployeeCode || '').trim().toUpperCase().slice(0, 24);
-  const isBroadcast = Boolean(payload.broadcastAll);
+  const requestedUid =
+    !payload.broadcastAll && payload.assignedToUids.length > 0 ? payload.assignedToUids[0] : '';
 
-  // Resolve employee codes & names for reliable tracking and oversight
-  let routeEmpCode = cleanEmpCode;
-  if (!routeEmpCode && !isBroadcast && payload.assignedToUids.length > 0) {
-    try {
-      const mSnap = await getDocs(query(collection(db, `businesses/${businessId}/members`), limit(100)));
-      const found = mSnap.docs
-        .map((d) => d.data() as Member)
-        .find((m) => m.status !== 'removed' && m.uid === payload.assignedToUids[0]);
-      if (found?.employeeCode) {
-        routeEmpCode = found.employeeCode.trim().toUpperCase();
+  // Resolve target member from passed list or Firestore members collection
+  let targetMember: Member | null = null;
+  if (!payload.broadcastAll && (cleanEmpCode || requestedUid)) {
+    const membersPath = `businesses/${verifiedBusinessId}/members`;
+    const pool: Member[] =
+      members && members.length > 0
+        ? members
+        : await getDocs(query(collection(db, membersPath), limit(200)))
+            .then((snap) => snap.docs.map((d) => d.data() as Member))
+            .catch((err) => {
+              console.error('[createOwnerTask] Members lookup failed:', {
+                path: membersPath,
+                operation: OperationType.LIST,
+                authUid,
+                error: err,
+              });
+              return [] as Member[];
+            });
+
+    const activePool = pool.filter((m) => m.status !== 'removed');
+    if (cleanEmpCode) {
+      targetMember =
+        activePool.find((m) => (m.employeeCode || '').trim().toUpperCase() === cleanEmpCode) || null;
+      if (!targetMember) {
+        throw new Error(`No active team member found with Employee ID ${cleanEmpCode}.`);
       }
-    } catch {
-      // handled below
+    } else if (requestedUid) {
+      targetMember = activePool.find((m) => m.uid === requestedUid) || null;
+      if (!targetMember) {
+        throw new Error('Selected team member could not be found in this workspace.');
+      }
     }
   }
 
+  const isSingle = Boolean(targetMember);
+  const targetType: 'single' | 'all' = isSingle ? 'single' : 'all';
+  const assignedToUid = targetMember ? targetMember.uid : null;
+  const assignedToEmpCode = targetMember
+    ? (targetMember.employeeCode || '').trim().toUpperCase().slice(0, 24)
+    : 'ALL';
+  const assignedToName = targetMember
+    ? (targetMember.displayName || 'Team Member').trim().slice(0, 120) || 'Team Member'
+    : 'All Employees';
+  const assignedToAvatar =
+    targetMember &&
+    typeof targetMember.photoURL === 'string' &&
+    targetMember.photoURL.length > 0 &&
+    targetMember.photoURL.length <= 1000
+      ? targetMember.photoURL
+      : null;
+  const assignedToRole: 'owner' | 'manager' | 'employee' | 'all' = targetMember
+    ? targetMember.role
+    : 'all';
+  const normalizedDeadline =
+    payload.deadline && payload.deadline.trim() ? payload.deadline.trim().slice(0, 40) : null;
+  const cleanStartDate =
+    ((payload.startDate && payload.startDate.trim()) || todayIso()).slice(0, 40);
+  const cleanOwnerName = (owner.displayName || currentUser.displayName || 'Owner')
+    .trim()
+    .slice(0, 120);
+
   const taskData = {
     id,
-    businessId,
+    businessId: verifiedBusinessId,
     taskCode,
     title: payload.title.trim().slice(0, 200),
-    description: payload.description.trim().slice(0, 10000),
+    description: (payload.description || '').trim().slice(0, 10000),
     priority: payload.priority,
     status: 'pending' as TaskStatus,
     approvalStatus: 'approved' as const,
     assignmentType: 'owner_direct' as const,
-    targetEmployeeCode: routeEmpCode,
-    targetType: isBroadcast || !routeEmpCode ? ('all' as const) : ('single' as const),
-    assignedTo: isBroadcast || !routeEmpCode ? 'ALL' : (payload.assignedToUids[0] || ''),
-    assignedToUid: isBroadcast || !routeEmpCode ? null : (payload.assignedToUids[0] || null),
-    assignedToEmpCode: isBroadcast || !routeEmpCode ? null : routeEmpCode,
-    assignedToRole: (isBroadcast || !routeEmpCode ? 'all' : 'employee') as 'owner' | 'manager' | 'employee' | 'all',
-    broadcastAll: isBroadcast || !routeEmpCode,
-    assignedToUids: isBroadcast || !routeEmpCode ? [] : payload.assignedToUids.slice(0, 50),
-    assignedToEmployeeCodes: isBroadcast || !routeEmpCode ? [] : (routeEmpCode ? [routeEmpCode] : []),
-    assignedToNames: isBroadcast || !routeEmpCode ? ['All employees'] : [],
-    originalAssigneeUid: isBroadcast || !routeEmpCode ? null : (payload.assignedToUids[0] || null),
-    originalAssigneeEmpCode: isBroadcast || !routeEmpCode ? null : routeEmpCode,
-    originalEmployeeCode: isBroadcast || !routeEmpCode ? '' : routeEmpCode,
-    lastApprovedByUid: owner.uid,
-    createdByUid: owner.uid,
-    createdByName: owner.displayName,
+    targetEmployeeCode: isSingle ? assignedToEmpCode : '',
+    targetType,
+    assignedTo: isSingle && assignedToUid ? assignedToUid : 'ALL',
+    assignedToUid,
+    assignedToEmpCode,
+    assignedToName,
+    assignedToAvatar,
+    assignedToRole,
+    broadcastAll: !isSingle,
+    assignedToUids: isSingle && assignedToUid ? [assignedToUid] : [],
+    assignedToEmployeeCodes: isSingle ? [assignedToEmpCode] : [],
+    assignedToNames: [assignedToName],
+    originalAssigneeUid: assignedToUid,
+    originalAssigneeEmpCode: assignedToEmpCode,
+    originalEmployeeCode: isSingle ? assignedToEmpCode : '',
+    lastApprovedByUid: authUid,
+    createdByUid: authUid,
+    createdByName: cleanOwnerName,
     createdByRole: 'owner' as UserRole,
-    approvedByUid: owner.uid,
-    approvedBy: owner.uid,
+    approvedByUid: authUid,
+    approvedBy: authUid,
     approvedAt: serverTimestamp(),
-    startDate: payload.startDate || todayIso(),
-    deadline: payload.deadline || plusDaysIso(3),
+    startDate: cleanStartDate,
+    deadline: normalizedDeadline,
     progress: 0,
     attachments: (payload.attachments || []).slice(0, 20),
     proofOfWork: [],
@@ -664,57 +807,76 @@ export async function createOwnerTask(
     updatedAt: serverTimestamp(),
   };
 
+  // PRIMARY WRITE: write directly to businesses/{verifiedBusinessId}/tasks/{id} FIRST
+  const sanitizedPayload = stripUndefined(taskData);
   try {
-    await setDoc(doc(db, `businesses/${businessId}/tasks`, id), taskData);
+    await setDoc(doc(db, `businesses/${verifiedBusinessId}/tasks`, id), sanitizedPayload);
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `businesses/${businessId}/tasks/${id}`);
+    console.error('[createOwnerTask] Primary task write failed:', {
+      path: verifiedTaskPath,
+      operation: OperationType.CREATE,
+      authUid,
+      emailVerified,
+      businessId: verifiedBusinessId,
+      documentOwnerUid,
+      createdByUid: taskData.createdByUid,
+      createdByRole: taskData.createdByRole,
+      targetEmpCode: assignedToEmpCode,
+      payloadKeys: Object.keys(sanitizedPayload),
+      error,
+    });
+    handleFirestoreError(error, OperationType.CREATE, verifiedTaskPath);
   }
 
-  // Exact inbox routing helper (sets assignedToUid, assignedToEmpCode, assignedToRole, originalAssignee*)
-  const routed = await assignTaskByEmpCode(
-    businessId,
-    id,
-    isBroadcast ? '' : routeEmpCode,
-    owner.uid,
-    { setOriginal: true },
-  );
+  // SECONDARY WRITE 1 (isolated, non-fatal): activityLogs
+  try {
+    await logActivity(verifiedBusinessId, {
+      uid: authUid,
+      name: cleanOwnerName,
+      role: 'owner',
+      action: 'Task created',
+      detail: `Issued ${taskCode} — ${taskData.title}`,
+      targetType: 'task',
+    });
+  } catch (err) {
+    console.error('[createOwnerTask] Secondary activityLogs write failed (non-fatal):', {
+      path: `businesses/${verifiedBusinessId}/activityLogs`,
+      operation: OperationType.CREATE,
+      authUid,
+      error: err,
+    });
+  }
 
-  await logActivity(businessId, {
-    uid: owner.uid,
-    name: owner.displayName,
-    role: 'owner',
-    action: 'Task created',
-    detail: `Issued ${taskCode} — ${taskData.title}`,
-    targetType: 'task',
-  });
-
-  // Notify assigned members
-  if (routed.targetType === 'all' || !routed.targetMember) {
-    await createNotification(businessId, 'all', `New task ${taskCode}`, taskData.title, 'task');
-  } else {
-    await createNotification(
-      businessId,
-      routed.targetMember.uid,
-      `Assigned ${taskCode}`,
-      taskData.title,
-      'task',
-    );
+  // SECONDARY WRITE 2 (isolated, non-fatal): notifications
+  try {
+    if (!isSingle || !assignedToUid) {
+      await createNotification(
+        verifiedBusinessId,
+        'all',
+        `New task ${taskCode}`,
+        taskData.title,
+        'task',
+      );
+    } else {
+      await createNotification(
+        verifiedBusinessId,
+        assignedToUid,
+        `Assigned ${taskCode}`,
+        taskData.title,
+        'task',
+      );
+    }
+  } catch (err) {
+    console.error('[createOwnerTask] Secondary notifications write failed (non-fatal):', {
+      path: `businesses/${verifiedBusinessId}/notifications`,
+      operation: OperationType.CREATE,
+      authUid,
+      error: err,
+    });
   }
 
   return {
     ...taskData,
-    targetType: routed.targetType,
-    broadcastAll: routed.targetType === 'all',
-    assignedToUid: routed.targetMember?.uid || null,
-    assignedToEmpCode: routed.targetMember?.employeeCode?.toUpperCase() || null,
-    assignedToRole: routed.targetMember?.role || 'all',
-    assignedTo: routed.targetMember?.uid || 'ALL',
-    assignedToUids: routed.targetMember ? [routed.targetMember.uid] : [],
-    assignedToEmployeeCodes: routed.targetMember ? [routed.targetMember.employeeCode.toUpperCase()] : [],
-    assignedToNames: routed.targetMember ? [routed.targetMember.displayName] : ['All employees'],
-    originalAssigneeUid: routed.targetMember?.uid || null,
-    originalAssigneeEmpCode: routed.targetMember?.employeeCode?.toUpperCase() || null,
-    originalEmployeeCode: routed.targetMember?.employeeCode?.toUpperCase() || '',
     approvedAt: new Date().toISOString(),
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -1348,6 +1510,7 @@ export async function updateTaskProgress(
     rating?: number;
     reviewNote?: string;
   },
+  members?: Member[],
 ): Promise<void> {
   const payload: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
@@ -1356,22 +1519,67 @@ export async function updateTaskProgress(
   if (updates.progress !== undefined) payload.progress = Math.max(0, Math.min(100, Math.round(updates.progress)));
   if (updates.proofOfWork !== undefined) payload.proofOfWork = updates.proofOfWork.slice(0, 20);
   if (updates.rating !== undefined) payload.rating = updates.rating;
-  if (updates.reviewNote !== undefined) payload.reviewNote = updates.reviewNote.slice(0, 1000);
+  if (updates.reviewNote !== undefined) payload.reviewNote = (updates.reviewNote || '').slice(0, 1000);
 
   try {
-    await updateDoc(doc(db, `businesses/${businessId}/tasks`, task.id), payload);
+    await updateDoc(doc(db, `businesses/${businessId}/tasks`, task.id), stripUndefined(payload));
   } catch (error) {
+    console.error('updateTaskProgress failed:', error);
     handleFirestoreError(error, OperationType.UPDATE, `businesses/${businessId}/tasks/${task.id}`);
   }
 
-  await logActivity(businessId, {
-    uid: actor.uid,
-    name: actor.displayName,
-    role: actor.role,
-    action: updates.status === 'in_review' ? 'Submitted for review' : 'Task updated',
-    detail: `${task.taskCode} — status: ${updates.status || task.status} (${updates.progress ?? task.progress}%)`,
-    targetType: 'task',
-  });
+  const nextProgress = updates.progress !== undefined
+    ? Math.max(0, Math.min(100, Math.round(updates.progress)))
+    : (task.progress || 0);
+  const nextStatus = updates.status || task.status;
+
+  try {
+    await logActivity(businessId, {
+      uid: actor.uid,
+      name: actor.displayName,
+      role: actor.role,
+      action: updates.status === 'in_review' ? 'Submitted for review' : 'Task updated',
+      detail: `${task.taskCode} — status: ${nextStatus} (${nextProgress}%)`,
+      targetType: 'task',
+    });
+  } catch (err) {
+    console.error('Non-fatal activity log error on updateTaskProgress:', err);
+  }
+
+  // Notify BOTH Owner and all active Managers when an Employee updates progress, adds proof, or submits for review
+  if (actor.role !== 'owner' && members && members.length > 0) {
+    const recipients = Array.from(
+      new Set(
+        members
+          .filter(
+            (m) =>
+              m.status !== 'removed' &&
+              (m.role === 'owner' || m.role === 'manager') &&
+              m.uid !== actor.uid,
+          )
+          .map((m) => m.uid),
+      ),
+    );
+    const notifTitle =
+      updates.status === 'in_review'
+        ? `${task.taskCode} submitted for review`
+        : updates.proofOfWork !== undefined
+          ? `${task.taskCode} proof updated`
+          : `${task.taskCode} progress · ${nextProgress}%`;
+    const remaining = Math.max(0, 100 - nextProgress);
+    const notifBody =
+      updates.proofOfWork !== undefined
+        ? `${actor.displayName} (${actor.employeeCode}) added a deliverable on ${task.title}.`
+        : `${actor.displayName} (${actor.employeeCode}) — ${nextProgress}% done, ${remaining}% remaining.`;
+
+    await Promise.all(
+      recipients.map((uid) =>
+        createNotification(businessId, uid, notifTitle, notifBody, 'task').catch((err) =>
+          console.error('Non-fatal notify error:', err),
+        ),
+      ),
+    );
+  }
 }
 
 export async function deleteTask(businessId: string, task: Task, owner: Member): Promise<void> {
@@ -1500,6 +1708,7 @@ export async function logActivity(
   },
 ): Promise<void> {
   const id = generateDocId('log');
+  const path = `businesses/${businessId}/activityLogs/${id}`;
   try {
     await setDoc(doc(db, `businesses/${businessId}/activityLogs`, id), {
       id,
@@ -1512,8 +1721,13 @@ export async function logActivity(
       targetType: entry.targetType,
       createdAt: serverTimestamp(),
     });
-  } catch {
-    // non-fatal audit log write failure
+  } catch (err) {
+    console.error('[logActivity] Non-fatal write failed:', {
+      path,
+      operation: OperationType.CREATE,
+      authUid: auth.currentUser?.uid ?? null,
+      error: err,
+    });
   }
 }
 
@@ -1525,6 +1739,7 @@ export async function createNotification(
   type: 'task' | 'approval' | 'message' | 'system',
 ): Promise<void> {
   const id = generateDocId('ntf');
+  const path = `businesses/${businessId}/notifications/${id}`;
   try {
     await setDoc(doc(db, `businesses/${businessId}/notifications`, id), {
       id,
@@ -1536,8 +1751,13 @@ export async function createNotification(
       read: false,
       createdAt: serverTimestamp(),
     });
-  } catch {
-    // non-fatal notification
+  } catch (err) {
+    console.error('[createNotification] Non-fatal write failed:', {
+      path,
+      operation: OperationType.CREATE,
+      authUid: auth.currentUser?.uid ?? null,
+      error: err,
+    });
   }
 }
 

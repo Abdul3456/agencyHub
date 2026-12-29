@@ -110,6 +110,8 @@ export interface Task {
   assignedTo?: string;
   assignedToUid?: string | null;
   assignedToEmpCode?: string | null;
+  assignedToName?: string | null;
+  assignedToAvatar?: string | null;
   assignedToRole?: 'owner' | 'manager' | 'employee' | 'all';
   broadcastAll: boolean;
   assignedToUids: string[];
@@ -134,7 +136,7 @@ export interface Task {
   approvedBy?: string;
   approvedAt?: unknown;
   startDate: string;
-  deadline: string;
+  deadline: string | null;
   progress: number;
   attachments?: TaskAttachment[];
   proofOfWork?: TaskAttachment[];
