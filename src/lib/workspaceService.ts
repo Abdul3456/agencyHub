@@ -30,6 +30,7 @@ import {
   plusDaysIso,
   todayIso,
 } from './utils';
+import { assignTaskByEmpCode } from '../services/taskRouting';
 import type {
   ActivityLog,
   Business,
@@ -607,45 +608,20 @@ export async function createOwnerTask(
   const isBroadcast = Boolean(payload.broadcastAll);
 
   // Resolve employee codes & names for reliable tracking and oversight
-  let resolvedCodes: string[] = [];
-  let resolvedNames: string[] = [];
-  let allMembers: Member[] = [];
-  try {
-    const mSnap = await getDocs(query(collection(db, `businesses/${businessId}/members`), limit(100)));
-    allMembers = mSnap.docs.map((d) => d.data() as Member).filter((m) => m.status !== 'removed');
-  } catch {
-    allMembers = [];
-  }
-
-  const matchedMembers = allMembers.filter((m) => payload.assignedToUids.includes(m.uid));
-  if (cleanEmpCode) {
-    resolvedCodes = [cleanEmpCode];
-    const byCode = allMembers.find(
-      (m) => (m.employeeCode || '').trim().toUpperCase() === cleanEmpCode,
-    );
-    if (byCode) {
-      resolvedNames = [byCode.displayName];
-    } else if (matchedMembers.length > 0) {
-      resolvedNames = matchedMembers.map((m) => m.displayName);
+  let routeEmpCode = cleanEmpCode;
+  if (!routeEmpCode && !isBroadcast && payload.assignedToUids.length > 0) {
+    try {
+      const mSnap = await getDocs(query(collection(db, `businesses/${businessId}/members`), limit(100)));
+      const found = mSnap.docs
+        .map((d) => d.data() as Member)
+        .find((m) => m.status !== 'removed' && m.uid === payload.assignedToUids[0]);
+      if (found?.employeeCode) {
+        routeEmpCode = found.employeeCode.trim().toUpperCase();
+      }
+    } catch {
+      // handled below
     }
-  } else if (isBroadcast) {
-    resolvedCodes = [];
-    resolvedNames = ['All employees'];
-  } else if (matchedMembers.length > 0) {
-    resolvedCodes = matchedMembers
-      .map((m) => (m.employeeCode || '').trim().toUpperCase())
-      .filter(Boolean);
-    resolvedNames = matchedMembers.map((m) => m.displayName);
   }
-
-  const primaryAssigneeUid = !isBroadcast && payload.assignedToUids.length > 0 ? payload.assignedToUids[0] : '';
-  const primaryEmployeeCode = !isBroadcast && resolvedCodes.length > 0 ? resolvedCodes[0] : cleanEmpCode;
-
-  const assignedToValue = isBroadcast
-    ? 'ALL'
-    : payload.assignedToUids.length === 1
-      ? payload.assignedToUids[0]
-      : '';
 
   const taskData = {
     id,
@@ -657,15 +633,20 @@ export async function createOwnerTask(
     status: 'pending' as TaskStatus,
     approvalStatus: 'approved' as const,
     assignmentType: 'owner_direct' as const,
-    targetEmployeeCode: cleanEmpCode,
-    targetType: isBroadcast ? ('all' as const) : ('single' as const),
-    assignedTo: assignedToValue,
-    broadcastAll: isBroadcast,
-    assignedToUids: payload.assignedToUids.slice(0, 50),
-    assignedToEmployeeCodes: resolvedCodes.slice(0, 50),
-    assignedToNames: resolvedNames.slice(0, 50),
-    originalAssigneeUid: primaryAssigneeUid,
-    originalEmployeeCode: primaryEmployeeCode,
+    targetEmployeeCode: routeEmpCode,
+    targetType: isBroadcast || !routeEmpCode ? ('all' as const) : ('single' as const),
+    assignedTo: isBroadcast || !routeEmpCode ? 'ALL' : (payload.assignedToUids[0] || ''),
+    assignedToUid: isBroadcast || !routeEmpCode ? null : (payload.assignedToUids[0] || null),
+    assignedToEmpCode: isBroadcast || !routeEmpCode ? null : routeEmpCode,
+    assignedToRole: (isBroadcast || !routeEmpCode ? 'all' : 'employee') as 'owner' | 'manager' | 'employee' | 'all',
+    broadcastAll: isBroadcast || !routeEmpCode,
+    assignedToUids: isBroadcast || !routeEmpCode ? [] : payload.assignedToUids.slice(0, 50),
+    assignedToEmployeeCodes: isBroadcast || !routeEmpCode ? [] : (routeEmpCode ? [routeEmpCode] : []),
+    assignedToNames: isBroadcast || !routeEmpCode ? ['All employees'] : [],
+    originalAssigneeUid: isBroadcast || !routeEmpCode ? null : (payload.assignedToUids[0] || null),
+    originalAssigneeEmpCode: isBroadcast || !routeEmpCode ? null : routeEmpCode,
+    originalEmployeeCode: isBroadcast || !routeEmpCode ? '' : routeEmpCode,
+    lastApprovedByUid: owner.uid,
     createdByUid: owner.uid,
     createdByName: owner.displayName,
     createdByRole: 'owner' as UserRole,
@@ -689,6 +670,15 @@ export async function createOwnerTask(
     handleFirestoreError(error, OperationType.CREATE, `businesses/${businessId}/tasks/${id}`);
   }
 
+  // Exact inbox routing helper (sets assignedToUid, assignedToEmpCode, assignedToRole, originalAssignee*)
+  const routed = await assignTaskByEmpCode(
+    businessId,
+    id,
+    isBroadcast ? '' : routeEmpCode,
+    owner.uid,
+    { setOriginal: true },
+  );
+
   await logActivity(businessId, {
     uid: owner.uid,
     name: owner.displayName,
@@ -699,16 +689,32 @@ export async function createOwnerTask(
   });
 
   // Notify assigned members
-  if (taskData.broadcastAll) {
+  if (routed.targetType === 'all' || !routed.targetMember) {
     await createNotification(businessId, 'all', `New task ${taskCode}`, taskData.title, 'task');
   } else {
-    for (const uid of taskData.assignedToUids.slice(0, 10)) {
-      await createNotification(businessId, uid, `Assigned ${taskCode}`, taskData.title, 'task');
-    }
+    await createNotification(
+      businessId,
+      routed.targetMember.uid,
+      `Assigned ${taskCode}`,
+      taskData.title,
+      'task',
+    );
   }
 
   return {
     ...taskData,
+    targetType: routed.targetType,
+    broadcastAll: routed.targetType === 'all',
+    assignedToUid: routed.targetMember?.uid || null,
+    assignedToEmpCode: routed.targetMember?.employeeCode?.toUpperCase() || null,
+    assignedToRole: routed.targetMember?.role || 'all',
+    assignedTo: routed.targetMember?.uid || 'ALL',
+    assignedToUids: routed.targetMember ? [routed.targetMember.uid] : [],
+    assignedToEmployeeCodes: routed.targetMember ? [routed.targetMember.employeeCode.toUpperCase()] : [],
+    assignedToNames: routed.targetMember ? [routed.targetMember.displayName] : ['All employees'],
+    originalAssigneeUid: routed.targetMember?.uid || null,
+    originalAssigneeEmpCode: routed.targetMember?.employeeCode?.toUpperCase() || null,
+    originalEmployeeCode: routed.targetMember?.employeeCode?.toUpperCase() || '',
     approvedAt: new Date().toISOString(),
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),

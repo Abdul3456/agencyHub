@@ -38,7 +38,7 @@ service cloud.firestore {
     }
 
     function isOptionalString(data, key, maxLen) {
-      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
     }
 
     function isOptionalNumber(data, key, minVal, maxVal) {
@@ -164,8 +164,10 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status',
           'approvalStatus', 'assignmentType', 'targetEmployeeCode', 'targetType', 'assignedTo',
+          'assignedToUid', 'assignedToEmpCode', 'assignedToRole',
           'broadcastAll', 'assignedToUids', 'assignedToEmployeeCodes', 'assignedToNames',
-          'originalAssigneeUid', 'originalEmployeeCode', 'sourceTaskId',
+          'originalAssigneeUid', 'originalAssigneeEmpCode', 'originalEmployeeCode',
+          'reassignedAt', 'lastApprovedByUid', 'sourceTaskId',
           'currentEmployeeCode', 'currentAssigneeName', 'proposedEmployeeCode',
           'proposedAssigneeUid', 'proposedAssigneeName', 'reassignmentNote',
           'createdByUid', 'createdByName', 'createdByRole', 'approvedByUid', 'approvedBy',
@@ -178,12 +180,15 @@ service cloud.firestore {
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
         && data.description is string && data.description.size() <= 10000
         && data.priority in ['Low', 'Medium', 'High', 'Urgent']
-        && data.status in ['todo', 'pending', 'in_progress', 'in_review', 'completed', 'overdue', 'pending_owner_approval', 'rejected']
+        && data.status in ['draft', 'todo', 'pending', 'in_progress', 'review', 'in_review', 'completed', 'overdue', 'pending_owner_approval', 'rejected']
         && (!('approvalStatus' in data) || data.approvalStatus in ['approved', 'pending_owner_approval', 'rejected', 'none'])
         && data.assignmentType in ['owner_direct', 'manager_request_specific', 'manager_request_all', 'reassign_request']
         && isOptionalString(data, 'targetEmployeeCode', 24)
         && (!('targetType' in data) || data.targetType in ['single', 'all'])
         && isOptionalString(data, 'assignedTo', 128)
+        && isOptionalString(data, 'assignedToUid', 128)
+        && isOptionalString(data, 'assignedToEmpCode', 24)
+        && (!('assignedToRole' in data) || data.assignedToRole in ['owner', 'manager', 'employee', 'all'])
         && data.broadcastAll is bool
         && data.assignedToUids is list && data.assignedToUids.size() <= 50
         && (data.assignedToUids.size() == 0 || data.assignedToUids[0] is string)
@@ -192,7 +197,10 @@ service cloud.firestore {
         && isBoundedList(data, 'assignedToNames', 50)
         && (!('assignedToNames' in data) || data.assignedToNames.size() == 0 || data.assignedToNames[0] is string)
         && isOptionalString(data, 'originalAssigneeUid', 128)
+        && isOptionalString(data, 'originalAssigneeEmpCode', 24)
         && isOptionalString(data, 'originalEmployeeCode', 24)
+        && (!('reassignedAt' in data) || data.reassignedAt == null || data.reassignedAt is timestamp)
+        && isOptionalString(data, 'lastApprovedByUid', 128)
         && isOptionalString(data, 'sourceTaskId', 128)
         && isOptionalString(data, 'currentEmployeeCode', 24)
         && isOptionalString(data, 'currentAssigneeName', 120)
@@ -205,7 +213,7 @@ service cloud.firestore {
         && isValidRole(data.createdByRole)
         && isOptionalString(data, 'approvedByUid', 128)
         && isOptionalString(data, 'approvedBy', 128)
-        && (!('approvedAt' in data) || data.approvedAt is timestamp)
+        && (!('approvedAt' in data) || data.approvedAt == null || data.approvedAt is timestamp)
         && data.startDate is string && data.startDate.size() <= 40
         && data.deadline is string && data.deadline.size() <= 40
         && data.progress is number && data.progress >= 0 && data.progress <= 100
@@ -213,6 +221,38 @@ service cloud.firestore {
         && isBoundedList(data, 'proofOfWork', 20)
         && isOptionalNumber(data, 'rating', 0, 5)
         && isOptionalString(data, 'reviewNote', 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReassignRequest(data) {
+      return data.keys().hasAll(['id', 'businessId', 'taskId', 'taskCode', 'toEmpCode', 'reason', 'status', 'requestedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'businessId', 'taskId', 'taskCode', 'taskTitle',
+          'fromUid', 'fromEmpCode', 'fromName',
+          'toUid', 'toEmpCode', 'toName',
+          'reason', 'status', 'requestedByUid', 'requestedByName',
+          'resolvedByUid', 'resolvedAt', 'decisionNote',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.businessId)
+        && isValidId(data.taskId)
+        && data.taskCode is string && data.taskCode.size() >= 3 && data.taskCode.size() <= 24
+        && isOptionalString(data, 'taskTitle', 200)
+        && isOptionalString(data, 'fromUid', 128)
+        && isOptionalString(data, 'fromEmpCode', 24)
+        && isOptionalString(data, 'fromName', 120)
+        && isOptionalString(data, 'toUid', 128)
+        && data.toEmpCode is string && data.toEmpCode.size() >= 2 && data.toEmpCode.size() <= 24
+        && isOptionalString(data, 'toName', 120)
+        && data.reason is string && data.reason.size() <= 1000
+        && data.status in ['pending', 'approved', 'rejected']
+        && isValidId(data.requestedByUid)
+        && isOptionalString(data, 'requestedByName', 120)
+        && isOptionalString(data, 'resolvedByUid', 128)
+        && (!('resolvedAt' in data) || data.resolvedAt == null || data.resolvedAt is timestamp)
+        && isOptionalString(data, 'decisionNote', 1000)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -448,20 +488,24 @@ service cloud.firestore {
           && (
             (isBusinessOwner(businessId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'description', 'priority', 'status', 'approvalStatus', 'assignedToUids',
-              'assignedToEmployeeCodes', 'assignedToNames', 'assignedTo', 'targetType',
-              'targetEmployeeCode', 'originalAssigneeUid', 'originalEmployeeCode',
+              'assignedToEmployeeCodes', 'assignedToNames', 'assignedTo',
+              'assignedToUid', 'assignedToEmpCode', 'assignedToRole',
+              'targetType', 'targetEmployeeCode',
+              'originalAssigneeUid', 'originalAssigneeEmpCode', 'originalEmployeeCode',
+              'reassignedAt', 'lastApprovedByUid',
               'sourceTaskId', 'currentEmployeeCode', 'currentAssigneeName',
               'proposedEmployeeCode', 'proposedAssigneeUid', 'proposedAssigneeName',
               'reassignmentNote', 'broadcastAll', 'approvedByUid', 'approvedBy',
               'approvedAt', 'startDate', 'deadline', 'progress', 'attachments',
               'proofOfWork', 'rating', 'reviewNote', 'updatedAt'
             ])) ||
-            ((request.auth.uid in existing().assignedToUids
-                || ('assignedTo' in existing() && existing().assignedTo == request.auth.uid)
+            ((('assignedToUid' in existing() && existing().assignedToUid == request.auth.uid)
+                || (!('assignedToUid' in existing()) && (request.auth.uid in existing().assignedToUids
+                  || ('assignedTo' in existing() && existing().assignedTo == request.auth.uid)))
                 || ('targetType' in existing() && existing().targetType == 'all')
                 || existing().broadcastAll == true)
-              && existing().status in ['todo', 'pending', 'in_progress', 'in_review', 'overdue']
-              && incoming().status in ['todo', 'pending', 'in_progress', 'in_review']
+              && existing().status in ['todo', 'pending', 'in_progress', 'review', 'in_review', 'overdue']
+              && incoming().status in ['todo', 'pending', 'in_progress', 'review', 'in_review']
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'proofOfWork', 'attachments', 'updatedAt']))
           );
         allow delete: if isVerified() && isValidId(businessId) && isValidId(taskId) && isBusinessOwner(businessId);
@@ -480,6 +524,40 @@ service cloud.firestore {
           allow update: if false;
           allow delete: if isVerified() && isValidId(businessId) && isValidId(taskId) && isValidId(commentId) && isBusinessOwner(businessId);
         }
+      }
+
+      // --- 3b-2. Approval-Gated Reassignment Requests ---
+      match /reassignRequests/{requestId} {
+        allow get: if isSignedIn() && isValidId(businessId) && isValidId(requestId) && isBusinessMember(businessId);
+        allow list: if isSignedIn() && isBusinessMember(businessId) && (
+          isBusinessOwner(businessId) || memberRole(businessId) == 'manager'
+        );
+        allow create: if isVerified() && isValidId(businessId) && isValidId(requestId)
+          && isBusinessMember(businessId)
+          && (isBusinessOwner(businessId) || memberRole(businessId) == 'manager')
+          && isValidReassignRequest(incoming())
+          && incoming().id == requestId
+          && incoming().businessId == businessId
+          && incoming().requestedByUid == request.auth.uid
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(businessId) && isValidId(requestId)
+          && isBusinessOwner(businessId)
+          && isValidReassignRequest(incoming())
+          && existing().status == 'pending'
+          && incoming().status in ['approved', 'rejected']
+          && incoming().id == existing().id
+          && incoming().businessId == existing().businessId
+          && incoming().taskId == existing().taskId
+          && incoming().taskCode == existing().taskCode
+          && incoming().requestedByUid == existing().requestedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'toUid', 'toEmpCode', 'toName', 'resolvedByUid', 'resolvedAt', 'decisionNote', 'updatedAt'
+          ]);
+        allow delete: if isVerified() && isValidId(businessId) && isValidId(requestId) && isBusinessOwner(businessId);
       }
 
       // --- 3c. Public Company Group Chat (Owner-only delete authority) ---

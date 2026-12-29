@@ -3,9 +3,11 @@ export type UserRole = 'owner' | 'manager' | 'employee';
 export type TaskPriority = 'Low' | 'Medium' | 'High' | 'Urgent';
 
 export type TaskStatus =
+  | 'draft'
   | 'todo'
   | 'pending'
   | 'in_progress'
+  | 'review'
   | 'in_review'
   | 'completed'
   | 'overdue'
@@ -106,12 +108,18 @@ export interface Task {
   targetEmployeeCode?: string;
   targetType?: 'single' | 'all';
   assignedTo?: string;
+  assignedToUid?: string | null;
+  assignedToEmpCode?: string | null;
+  assignedToRole?: 'owner' | 'manager' | 'employee' | 'all';
   broadcastAll: boolean;
   assignedToUids: string[];
   assignedToEmployeeCodes?: string[];
   assignedToNames?: string[];
-  originalAssigneeUid?: string;
+  originalAssigneeUid?: string | null;
+  originalAssigneeEmpCode?: string | null;
   originalEmployeeCode?: string;
+  reassignedAt?: unknown;
+  lastApprovedByUid?: string;
   sourceTaskId?: string;
   currentEmployeeCode?: string;
   currentAssigneeName?: string;
@@ -132,6 +140,29 @@ export interface Task {
   proofOfWork?: TaskAttachment[];
   rating?: number;
   reviewNote?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ReassignRequest {
+  id: string;
+  businessId: string;
+  taskId: string;
+  taskCode: string;
+  taskTitle?: string;
+  fromUid: string | null;
+  fromEmpCode: string | null;
+  fromName?: string;
+  toUid: string | null;
+  toEmpCode: string;
+  toName?: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  requestedByUid: string;
+  requestedByName?: string;
+  resolvedByUid?: string;
+  resolvedAt?: unknown;
+  decisionNote?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

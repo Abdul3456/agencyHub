@@ -120,7 +120,7 @@ export function TeamView({
   function memberTaskMetrics(member: Member) {
     const mTasks = tasks.filter((t) => isTaskVisibleToMember(t, member));
     const open = mTasks.filter((t) =>
-      ['pending', 'todo', 'in_progress', 'in_review', 'overdue'].includes(t.status),
+      ['pending', 'todo', 'in_progress', 'review', 'in_review', 'overdue'].includes(t.status),
     );
     const overdue = open.filter((t) => isTaskOverdue(t) || t.status === 'overdue');
     const proofs = mTasks.flatMap((t) => (t.proofOfWork || []).map((p) => ({ ...p, taskCode: t.taskCode })));

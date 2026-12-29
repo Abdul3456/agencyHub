@@ -22,10 +22,11 @@ import {
   isTaskVisibleToMember,
   statusLabel,
 } from '../lib/utils';
-import type { Member, Task, TaskStatus } from '../types/meridian';
+import type { Member, ReassignRequest, Task, TaskStatus } from '../types/meridian';
 
 interface TasksViewProps {
   tasks: Task[];
+  reassignRequests: ReassignRequest[];
   members: Member[];
   currentMember: Member;
   onOpenNewTask: () => void;
@@ -33,10 +34,11 @@ interface TasksViewProps {
   onManagerAssign: (payload: { taskCode: string; employeeCode: string; note: string }) => Promise<void>;
   onRequestReassign: (payload: {
     sourceTask: Task;
-    currentEmployeeCode: string;
-    currentAssigneeName: string;
-    proposedEmployeeCode: string;
-    note: string;
+    fromUid: string | null;
+    fromEmpCode: string | null;
+    fromName: string;
+    toEmpCode: string;
+    reason: string;
   }) => Promise<void>;
   onCopyCode: (code: string) => void;
 }
@@ -44,12 +46,13 @@ interface TasksViewProps {
 const BOARD_COLUMNS: { id: TaskStatus | 'open'; title: string; statuses: TaskStatus[] }[] = [
   { id: 'pending', title: 'Assigned', statuses: ['todo', 'pending'] },
   { id: 'in_progress', title: 'In Progress', statuses: ['in_progress', 'overdue'] },
-  { id: 'in_review', title: 'In Review', statuses: ['in_review'] },
+  { id: 'in_review', title: 'In Review', statuses: ['review', 'in_review'] },
   { id: 'completed', title: 'Completed', statuses: ['completed'] },
 ];
 
 export function TasksView({
   tasks,
+  reassignRequests,
   members,
   currentMember,
   onOpenNewTask,
@@ -104,16 +107,16 @@ export function TasksView({
     [tasks],
   );
 
-  // Map of taskId / taskCode that currently have a pending reassign_request
+  // Map of taskId that currently has a pending reassignRequest in businesses/{businessId}/reassignRequests
   const pendingReassignTaskIds = useMemo(() => {
     const set = new Set<string>();
-    tasks.forEach((t) => {
-      if (t.assignmentType === 'reassign_request' && t.status === 'pending_owner_approval') {
-        if (t.sourceTaskId) set.add(t.sourceTaskId);
+    reassignRequests.forEach((r) => {
+      if (r.status === 'pending' && r.taskId) {
+        set.add(r.taskId);
       }
     });
     return set;
-  }, [tasks]);
+  }, [reassignRequests]);
 
   const isOversightMode = isManager && managerScope === 'oversight';
   const baseTasks = isOversightMode ? oversightTasks : myVisibleTasks;
@@ -123,41 +126,51 @@ export function TasksView({
     return baseTasks.filter((t) => {
       if (filter === 'today' && !isTaskDueToday(t)) return false;
       if (filter === 'pending' && !['todo', 'pending', 'in_progress'].includes(t.status)) return false;
-      if (filter === 'in_review' && t.status !== 'in_review') return false;
+      if (filter === 'in_review' && t.status !== 'in_review' && t.status !== 'review') return false;
       if (filter === 'completed' && t.status !== 'completed') return false;
       if (filter === 'overdue' && !isTaskOverdue(t) && t.status !== 'overdue') return false;
       if (!q) return true;
+      const inboxCodeMatch = (t.assignedToEmpCode || '').toLowerCase().includes(q);
       const codeMatch = (t.assignedToEmployeeCodes || []).some((c) => c.toLowerCase().includes(q));
       const nameMatch = (t.assignedToNames || []).some((n) => n.toLowerCase().includes(q));
+      const uidMemberName = t.assignedToUid ? (memberByUid.get(t.assignedToUid)?.displayName || '').toLowerCase().includes(q) : false;
       return (
         t.title.toLowerCase().includes(q) ||
         t.taskCode.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
+        inboxCodeMatch ||
         codeMatch ||
-        nameMatch
+        nameMatch ||
+        uidMemberName
       );
     });
-  }, [baseTasks, filter, search]);
+  }, [baseTasks, filter, search, memberByUid]);
 
   const myRequests = useMemo(
     () => tasks.filter((t) => t.createdByUid === currentMember.uid && t.assignmentType !== 'owner_direct'),
     [tasks, currentMember.uid],
   );
 
-  function resolveCurrentAssignee(task: Task): { name: string; code: string; isBroadcast: boolean } {
-    if (task.broadcastAll || task.targetType === 'all' || task.assignedTo === 'ALL') {
-      return { name: 'All employees', code: 'ALL', isBroadcast: true };
+  function resolveCurrentAssignee(task: Task): { uid: string | null; name: string; code: string; isBroadcast: boolean } {
+    if (task.targetType === 'all' || task.assignedToRole === 'all' || task.broadcastAll || task.assignedTo === 'ALL') {
+      return { uid: null, name: 'All employees', code: 'ALL', isBroadcast: true };
     }
-    const uid = task.assignedToUids?.[0] || (task.assignedTo && task.assignedTo !== 'ALL' ? task.assignedTo : '');
+    // Message-inbox single source of truth: assignedToUid / assignedToEmpCode first
+    const uid =
+      (task.assignedToUid !== undefined ? task.assignedToUid : null) ||
+      (task.assignedTo && task.assignedTo !== 'ALL' ? task.assignedTo : null) ||
+      task.assignedToUids?.[0] ||
+      null;
     const fromMember = uid ? memberByUid.get(uid) : undefined;
     const storedName = task.assignedToNames?.[0];
-    const storedCode = task.assignedToEmployeeCodes?.[0] || task.targetEmployeeCode || '';
-    const extraCount = (task.assignedToUids?.length || 0) > 1 ? task.assignedToUids.length - 1 : 0;
-
-    const primaryName = fromMember?.displayName || storedName || (uid ? '1 member' : 'Unassigned');
-    const name = extraCount > 0 ? `${primaryName.split(' ')[0]} +${extraCount}` : primaryName;
+    const storedCode =
+      (task.assignedToEmpCode !== undefined ? task.assignedToEmpCode : null) ||
+      task.assignedToEmployeeCodes?.[0] ||
+      task.targetEmployeeCode ||
+      '';
+    const name = fromMember?.displayName || storedName || (uid ? '1 member' : 'Unassigned');
     const code = (fromMember?.employeeCode || storedCode || '').toUpperCase();
-    return { name, code, isBroadcast: false };
+    return { uid, name, code, isBroadcast: false };
   }
 
   function assigneeSummary(task: Task): string {
@@ -201,10 +214,11 @@ export function TasksView({
     try {
       await onRequestReassign({
         sourceTask: reassignTarget,
-        currentEmployeeCode: reassignCurrent.code,
-        currentAssigneeName: reassignCurrent.name,
-        proposedEmployeeCode: proposedEmpCode,
-        note: reassignNote,
+        fromUid: reassignCurrent.uid,
+        fromEmpCode: reassignCurrent.isBroadcast ? null : (reassignCurrent.code || null),
+        fromName: reassignCurrent.name,
+        toEmpCode: proposedEmpCode,
+        reason: reassignNote,
       });
       setReassignTarget(null);
       setProposedEmpCode('');

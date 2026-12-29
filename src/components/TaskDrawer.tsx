@@ -578,19 +578,22 @@ export function TaskDrawer({
               <span>Due {formatShortDate(task.deadline)}</span>
               <span>·</span>
               <span>
-                {task.broadcastAll
+                {task.targetType === 'all' || task.broadcastAll
                   ? 'All employees'
                   : task.assignedToNames?.[0]
-                    ? `${task.assignedToNames[0]}${task.assignedToEmployeeCodes?.[0] ? ` (${task.assignedToEmployeeCodes[0]})` : ''}`
-                    : `${task.assignedToUids.length} assigned`}
+                    ? `${task.assignedToNames[0]}${(task.assignedToEmpCode || task.assignedToEmployeeCodes?.[0]) ? ` (${task.assignedToEmpCode || task.assignedToEmployeeCodes?.[0]})` : ''}`
+                    : (task.assignedToEmpCode || `${task.assignedToUids.length} assigned`)}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] font-mono ink-muted tabular-nums -mt-3">
               <span>Sent {formatTimestamp(task.createdAt)}</span>
-              {task.originalEmployeeCode &&
-                task.assignedToEmployeeCodes?.[0] &&
-                task.originalEmployeeCode !== task.assignedToEmployeeCodes[0] && (
-                  <span>· Originally assigned to {task.originalEmployeeCode}</span>
+              {(task.originalAssigneeEmpCode || task.originalEmployeeCode) &&
+                (task.assignedToEmpCode || task.assignedToEmployeeCodes?.[0]) &&
+                (task.originalAssigneeEmpCode || task.originalEmployeeCode) !==
+                  (task.assignedToEmpCode || task.assignedToEmployeeCodes?.[0]) && (
+                  <span>
+                    · Originally assigned to {task.originalAssigneeEmpCode || task.originalEmployeeCode}
+                  </span>
                 )}
             </div>
 

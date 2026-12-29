@@ -112,17 +112,27 @@ export function isTaskDueToday(task: Task): boolean {
 
 export function isOversightTask(task: Task): boolean {
   return (
-    task.assignmentType === 'owner_direct' &&
+    task.assignmentType !== 'reassign_request' &&
     task.status !== 'pending_owner_approval' &&
-    task.status !== 'rejected'
+    task.status !== 'rejected' &&
+    task.status !== 'draft'
   );
 }
 
+/**
+ * Message-inbox style visibility:
+ * - Single source of truth is `assignedToUid` whenever present on the document.
+ * - NEVER checks stale `assignedToUids` / `assignedToEmployeeCodes` arrays on routed tasks.
+ */
 export function isTaskVisibleToMember(task: Task, member: Member): boolean {
   if (task.assignmentType === 'reassign_request') {
     return false;
   }
-  if (task.status === 'pending_owner_approval' || task.status === 'rejected') {
+  if (
+    task.status === 'pending_owner_approval' ||
+    task.status === 'rejected' ||
+    task.status === 'draft'
+  ) {
     return false;
   }
   if (task.approvalStatus && task.approvalStatus !== 'approved' && task.approvalStatus !== 'none') {
@@ -131,19 +141,26 @@ export function isTaskVisibleToMember(task: Task, member: Member): boolean {
   if (member.role === 'owner') {
     return true;
   }
-  const memberCode = (member.employeeCode || '').trim().toUpperCase();
-  const inUids = Array.isArray(task.assignedToUids) && task.assignedToUids.includes(member.uid);
+
+  // Primary message-inbox rule: assignedToUid is the single source of truth
+  if ('assignedToUid' in task && task.assignedToUid !== undefined) {
+    if (task.assignedToUid === member.uid) {
+      return true;
+    }
+    if (task.targetType === 'all' && member.role === 'employee') {
+      return true;
+    }
+    return false;
+  }
+
+  // Legacy fallback only for tasks created before assignedToUid was introduced
   const directUid = task.assignedTo === member.uid;
-  const inCodes =
-    Boolean(memberCode) &&
-    Array.isArray(task.assignedToEmployeeCodes) &&
-    task.assignedToEmployeeCodes.some((c) => (c || '').trim().toUpperCase() === memberCode);
   const isBroadcast =
     task.targetType === 'all' ||
     task.assignedTo === 'ALL' ||
     task.broadcastAll === true;
 
-  if (inUids || directUid || inCodes) {
+  if (directUid) {
     return true;
   }
   if (isBroadcast && member.role === 'employee') {
@@ -154,9 +171,11 @@ export function isTaskVisibleToMember(task: Task, member: Member): boolean {
 
 export function statusLabel(status: TaskStatus): string {
   switch (status) {
+    case 'draft': return 'Draft';
     case 'todo': return 'Assigned';
     case 'pending': return 'Pending';
     case 'in_progress': return 'In progress';
+    case 'review': return 'In review';
     case 'in_review': return 'In review';
     case 'completed': return 'Completed';
     case 'overdue': return 'Overdue';

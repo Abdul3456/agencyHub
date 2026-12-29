@@ -39,11 +39,14 @@ import {
   markNotificationRead,
   regenerateInviteCode,
   removeMember,
-  submitManagerReassignRequest,
   submitManagerTaskAssignment,
   updateBusinessDetails,
   updateMemberMeta,
 } from './lib/workspaceService';
+import {
+  requestTaskReassignment,
+  resolveReassignmentRequest,
+} from './services/taskRouting';
 import { buildInviteUrl, formatTimestamp, roleLabel } from './lib/utils';
 import { AvatarCircle } from './components/AvatarCircle';
 import { CommandPalette } from './components/CommandPalette';
@@ -64,6 +67,7 @@ import type {
   Business,
   Member,
   NotificationItem,
+  ReassignRequest,
   Task,
   TaskAttachment,
   TaskPriority,
@@ -130,6 +134,7 @@ function MeridianApp() {
   const [business, setBusiness] = useState<Business | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [reassignRequests, setReassignRequests] = useState<ReassignRequest[]>([]);
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
@@ -213,6 +218,7 @@ function MeridianApp() {
         setBusiness(null);
         setMembers([]);
         setTasks([]);
+        setReassignRequests([]);
         setActivityLogs([]);
         setNotifications([]);
         return;
@@ -369,6 +375,29 @@ function MeridianApp() {
     return null;
   }, [user, members, business]);
 
+  // Owner & Manager live listener for approval-gated reassignRequests
+  useEffect(() => {
+    if (
+      !authReady ||
+      !user ||
+      !activeBusinessId ||
+      (currentMember?.role !== 'owner' && currentMember?.role !== 'manager')
+    ) {
+      setReassignRequests([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(
+        collection(db, `businesses/${activeBusinessId}/reassignRequests`),
+        orderBy('createdAt', 'desc'),
+        limit(100),
+      ),
+      (snap) => setReassignRequests(snap.docs.map((d) => d.data() as ReassignRequest)),
+      (err) => console.error('Reassign requests listener error:', err),
+    );
+    return unsub;
+  }, [authReady, user, activeBusinessId, currentMember?.role]);
+
   // Owner-only Activity Logs listener
   useEffect(() => {
     if (!authReady || !user || !activeBusinessId || currentMember?.role !== 'owner') {
@@ -487,8 +516,10 @@ function MeridianApp() {
     [notifications],
   );
   const pendingApprovalCount = useMemo(
-    () => tasks.filter((t) => t.status === 'pending_owner_approval').length,
-    [tasks],
+    () =>
+      tasks.filter((t) => t.status === 'pending_owner_approval').length +
+      reassignRequests.filter((r) => r.status === 'pending').length,
+    [tasks, reassignRequests],
   );
 
   // Navigation items strictly filtered by role (hide Approvals & Reports from non-Owners)
@@ -840,6 +871,7 @@ function MeridianApp() {
               currentMember={currentMember}
               members={members}
               tasks={tasks}
+              reassignRequests={reassignRequests}
               activityLogs={activityLogs}
               onApproveDecision={async (task, decision) => {
                 try {
@@ -855,6 +887,28 @@ function MeridianApp() {
                 } catch (err) {
                   pushToast({
                     title: 'Could not process approval',
+                    description: err instanceof Error ? err.message : 'Please try again.',
+                    tone: 'error',
+                  });
+                }
+              }}
+              onResolveReassign={async (req, decision) => {
+                try {
+                  const res = await resolveReassignmentRequest(
+                    business.id,
+                    req.id,
+                    decision,
+                    currentMember.uid,
+                    currentMember.displayName,
+                    '',
+                  );
+                  pushToast({
+                    title: res.toastTitle,
+                    tone: decision === 'approve' ? 'success' : 'default',
+                  });
+                } catch (err) {
+                  pushToast({
+                    title: 'Could not process reassignment',
                     description: err instanceof Error ? err.message : 'Please try again.',
                     tone: 'error',
                   });
@@ -927,6 +981,7 @@ function MeridianApp() {
           {activeTab === 'tasks' && (
             <TasksView
               tasks={tasks}
+              reassignRequests={reassignRequests}
               members={members}
               currentMember={currentMember}
               onOpenNewTask={() => openCreateTaskDrawer(null)}
@@ -950,15 +1005,22 @@ function MeridianApp() {
                 });
               }}
               onRequestReassign={async (payload) => {
-                const req = await submitManagerReassignRequest(
-                  business.id,
-                  currentMember,
-                  payload,
-                  members,
-                );
+                const req = await requestTaskReassignment(business.id, {
+                  taskId: payload.sourceTask.id,
+                  taskCode: payload.sourceTask.taskCode,
+                  taskTitle: payload.sourceTask.title,
+                  fromUid: payload.fromUid,
+                  fromEmpCode: payload.fromEmpCode,
+                  fromName: payload.fromName,
+                  toEmpCode: payload.toEmpCode,
+                  reason: payload.reason,
+                  requestedByUid: currentMember.uid,
+                  requestedByName: currentMember.displayName,
+                  ownerUid: business.ownerUid,
+                });
                 pushToast({
                   title: 'Reassign request sent',
-                  description: `${req.taskCode}: ${req.currentEmployeeCode} → ${req.proposedEmployeeCode} (awaiting Owner approval)`,
+                  description: `${req.taskCode}: ${req.fromEmpCode || 'ALL'} → ${req.toEmpCode} (awaiting Owner approval)`,
                   tone: 'success',
                 });
               }}
@@ -969,6 +1031,7 @@ function MeridianApp() {
           {activeTab === 'approvals' && isOwner && (
             <ApprovalsView
               tasks={tasks}
+              reassignRequests={reassignRequests}
               onDecide={async (task, decision, note) => {
                 try {
                   const res = await decideApproval(business.id, task, currentMember, decision, note);
@@ -983,6 +1046,29 @@ function MeridianApp() {
                 } catch (err) {
                   pushToast({
                     title: 'Could not process approval',
+                    description: err instanceof Error ? err.message : 'Please try again.',
+                    tone: 'error',
+                  });
+                  throw err;
+                }
+              }}
+              onResolveReassign={async (req, decision, note) => {
+                try {
+                  const res = await resolveReassignmentRequest(
+                    business.id,
+                    req.id,
+                    decision,
+                    currentMember.uid,
+                    currentMember.displayName,
+                    note,
+                  );
+                  pushToast({
+                    title: res.toastTitle,
+                    tone: decision === 'approve' ? 'success' : 'default',
+                  });
+                } catch (err) {
+                  pushToast({
+                    title: 'Could not process reassignment',
                     description: err instanceof Error ? err.message : 'Please try again.',
                     tone: 'error',
                   });

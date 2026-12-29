@@ -8,14 +8,16 @@ import {
   isTaskVisibleToMember,
   statusLabel,
 } from '../lib/utils';
-import type { ActivityLog, Member, Task, WorkspaceTab } from '../types/meridian';
+import type { ActivityLog, Member, ReassignRequest, Task, WorkspaceTab } from '../types/meridian';
 
 interface OverviewViewProps {
   currentMember: Member;
   members: Member[];
   tasks: Task[];
+  reassignRequests: ReassignRequest[];
   activityLogs: ActivityLog[];
   onApproveDecision: (task: Task, decision: 'approve' | 'reject') => Promise<void>;
+  onResolveReassign: (req: ReassignRequest, decision: 'approve' | 'reject') => Promise<void>;
   onSelectTask: (task: Task) => void;
   onNavigate: (tab: WorkspaceTab) => void;
 }
@@ -24,23 +26,32 @@ export function OverviewView({
   currentMember,
   members,
   tasks,
+  reassignRequests,
   activityLogs,
   onApproveDecision,
+  onResolveReassign,
   onSelectTask,
   onNavigate,
 }: OverviewViewProps) {
   const isOwner = currentMember.role === 'owner';
 
+  const pendingReassignList = useMemo(
+    () => reassignRequests.filter((r) => r.status === 'pending').slice(0, 6),
+    [reassignRequests],
+  );
+
   const ownerStats = useMemo(() => {
     const activeTeam = members.filter((m) => m.status !== 'removed').length;
     const workTasks = tasks.filter((t) => t.assignmentType !== 'reassign_request');
     const openTasks = workTasks.filter((t) =>
-      ['todo', 'pending', 'in_progress', 'in_review', 'overdue'].includes(t.status),
+      ['todo', 'pending', 'in_progress', 'review', 'in_review', 'overdue'].includes(t.status),
     ).length;
-    const pendingApprovals = tasks.filter((t) => t.status === 'pending_owner_approval').length;
+    const pendingApprovals =
+      tasks.filter((t) => t.status === 'pending_owner_approval').length +
+      reassignRequests.filter((r) => r.status === 'pending').length;
     const overdue = workTasks.filter((t) => isTaskOverdue(t) || t.status === 'overdue').length;
     return { activeTeam, openTasks, pendingApprovals, overdue };
-  }, [members, tasks]);
+  }, [members, tasks, reassignRequests]);
 
   const pendingApprovalList = useMemo(
     () => tasks.filter((t) => t.status === 'pending_owner_approval').slice(0, 6),
@@ -56,7 +67,7 @@ export function OverviewView({
     return {
       today: myTasks.filter((t) => isTaskDueToday(t) && t.status !== 'completed').length,
       pending: myTasks.filter((t) => ['todo', 'pending', 'in_progress'].includes(t.status)).length,
-      inReview: myTasks.filter((t) => t.status === 'in_review').length,
+      inReview: myTasks.filter((t) => t.status === 'in_review' || t.status === 'review').length,
       completed: myTasks.filter((t) => t.status === 'completed').length,
       overdue: myTasks.filter((t) => isTaskOverdue(t)).length,
     };
@@ -200,12 +211,43 @@ export function OverviewView({
             </button>
           </div>
 
-          {pendingApprovalList.length === 0 ? (
+          {pendingReassignList.length === 0 && pendingApprovalList.length === 0 ? (
             <div className="px-5 py-10 text-center text-[13px] ink-muted">
-              All manager delegations are reviewed. No approvals pending.
+              All reassignment requests and delegations are reviewed.
             </div>
           ) : (
             <div className="divide-y line-border">
+              {pendingReassignList.map((req) => (
+                <div key={req.id} className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[12px]">
+                      <span className="font-mono text-[11px] text-[#D97706] dark:text-[#FBBF24] tabular-nums">
+                        {req.taskCode}
+                      </span>
+                      <span className="font-medium truncate">{req.taskTitle || 'Reassign request'}</span>
+                    </div>
+                    <p className="text-[12px] ink-muted mt-0.5 truncate">
+                      {req.requestedByName || 'Manager'} · Reassign {req.fromEmpCode || 'ALL'} → {req.toEmpCode}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void onResolveReassign(req, 'reject')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md btn-secondary text-[12px] font-medium text-[#DC2626] dark:text-[#F87171]"
+                    >
+                      <X className="w-3.5 h-3.5" /> Reject
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onResolveReassign(req, 'approve')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md btn-primary text-[12px] font-medium"
+                    >
+                      <Check className="w-3.5 h-3.5" /> Approve
+                    </button>
+                  </div>
+                </div>
+              ))}
               {pendingApprovalList.map((task) => (
                 <div key={task.id} className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="min-w-0">

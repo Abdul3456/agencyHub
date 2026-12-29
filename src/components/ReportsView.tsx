@@ -41,7 +41,7 @@ export function ReportsView({
   const kpis = useMemo(() => {
     const workTasks = tasks.filter((t) => t.assignmentType !== 'reassign_request');
     const active = workTasks.filter((t) =>
-      ['todo', 'pending', 'in_progress', 'in_review'].includes(t.status),
+      ['todo', 'pending', 'in_progress', 'review', 'in_review'].includes(t.status),
     ).length;
     const completed = workTasks.filter((t) => t.status === 'completed').length;
     const pendingApprovals = tasks.filter(
@@ -63,7 +63,7 @@ export function ReportsView({
         name: m.displayName.split(' ')[0],
         completed: mTasks.filter((t) => t.status === 'completed').length,
         active: mTasks.filter((t) =>
-          ['todo', 'pending', 'in_progress', 'in_review'].includes(t.status),
+          ['todo', 'pending', 'in_progress', 'review', 'in_review'].includes(t.status),
         ).length,
       };
     });

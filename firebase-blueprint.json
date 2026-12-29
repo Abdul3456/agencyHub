@@ -103,18 +103,24 @@
         "title": { "type": "string", "maxLength": 200 },
         "description": { "type": "string", "maxLength": 10000 },
         "priority": { "type": "string", "enum": ["Low", "Medium", "High", "Urgent"] },
-        "status": { "type": "string", "enum": ["todo", "pending", "in_progress", "in_review", "completed", "overdue", "pending_owner_approval", "rejected"] },
+        "status": { "type": "string", "enum": ["draft", "todo", "pending", "in_progress", "review", "in_review", "completed", "overdue", "pending_owner_approval", "rejected"] },
         "approvalStatus": { "type": "string", "enum": ["approved", "pending_owner_approval", "rejected", "none"] },
         "assignmentType": { "type": "string", "enum": ["owner_direct", "manager_request_specific", "manager_request_all", "reassign_request"] },
         "targetEmployeeCode": { "type": "string", "maxLength": 24 },
         "targetType": { "type": "string", "enum": ["single", "all"] },
         "assignedTo": { "type": "string", "maxLength": 128 },
+        "assignedToUid": { "type": "string", "maxLength": 128 },
+        "assignedToEmpCode": { "type": "string", "maxLength": 24 },
+        "assignedToRole": { "type": "string", "enum": ["owner", "manager", "employee", "all"] },
         "broadcastAll": { "type": "boolean" },
         "assignedToUids": { "type": "array" },
         "assignedToEmployeeCodes": { "type": "array" },
         "assignedToNames": { "type": "array" },
         "originalAssigneeUid": { "type": "string", "maxLength": 128 },
+        "originalAssigneeEmpCode": { "type": "string", "maxLength": 24 },
         "originalEmployeeCode": { "type": "string", "maxLength": 24 },
+        "reassignedAt": { "type": "string", "format": "date-time" },
+        "lastApprovedByUid": { "type": "string", "maxLength": 128 },
         "sourceTaskId": { "type": "string", "maxLength": 128 },
         "currentEmployeeCode": { "type": "string", "maxLength": 24 },
         "currentAssigneeName": { "type": "string", "maxLength": 120 },
@@ -222,6 +228,34 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "businessId", "recipientUid", "title", "body", "type", "read", "createdAt"]
+    },
+    "ReassignRequest": {
+      "title": "ReassignRequest",
+      "description": "Approval-gated manager request to move a task from one assignee inbox to another.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskCode": { "type": "string", "maxLength": 24 },
+        "taskTitle": { "type": "string", "maxLength": 200 },
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "fromEmpCode": { "type": "string", "maxLength": 24 },
+        "fromName": { "type": "string", "maxLength": 120 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "toEmpCode": { "type": "string", "maxLength": 24 },
+        "toName": { "type": "string", "maxLength": 120 },
+        "reason": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "requestedByName": { "type": "string", "maxLength": 120 },
+        "resolvedByUid": { "type": "string", "maxLength": 128 },
+        "resolvedAt": { "type": "string", "format": "date-time" },
+        "decisionNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "taskId", "taskCode", "toEmpCode", "reason", "status", "requestedByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -256,6 +290,10 @@
     "/businesses/{businessId}/tasks/{taskId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/TaskComment" },
       "description": "Task comment thread entries."
+    },
+    "/businesses/{businessId}/reassignRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/ReassignRequest" },
+      "description": "Approval-gated manager task reassignment requests."
     },
     "/businesses/{businessId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/GroupMessage" },
