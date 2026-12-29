@@ -1,6 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Copy, LayoutGrid, List, Plus, Search, Send, Star } from 'lucide-react';
-import { formatShortDate, isTaskDueToday, isTaskOverdue, statusLabel } from '../lib/utils';
+import {
+  formatShortDate,
+  isTaskDueToday,
+  isTaskOverdue,
+  isTaskVisibleToMember,
+  statusLabel,
+} from '../lib/utils';
 import type { Member, Task, TaskStatus } from '../types/meridian';
 
 interface TasksViewProps {
@@ -14,7 +20,7 @@ interface TasksViewProps {
 }
 
 const BOARD_COLUMNS: { id: TaskStatus | 'open'; title: string; statuses: TaskStatus[] }[] = [
-  { id: 'todo', title: 'Assigned', statuses: ['todo'] },
+  { id: 'pending', title: 'Assigned', statuses: ['todo', 'pending'] },
   { id: 'in_progress', title: 'In Progress', statuses: ['in_progress', 'overdue'] },
   { id: 'in_review', title: 'In Review', statuses: ['in_review'] },
   { id: 'completed', title: 'Completed', statuses: ['completed'] },
@@ -49,22 +55,16 @@ export function TasksView({
     return map;
   }, [members]);
 
-  const visibleTasks = useMemo(() => {
-    return tasks.filter(
-      (t) =>
-        t.status !== 'pending_owner_approval' &&
-        t.status !== 'rejected' &&
-        (isOwner ||
-          t.assignedToUids?.includes(currentMember.uid) ||
-          (t.broadcastAll && currentMember.role === 'employee')),
-    );
-  }, [tasks, isOwner, currentMember]);
+  const visibleTasks = useMemo(
+    () => tasks.filter((t) => isTaskVisibleToMember(t, currentMember)),
+    [tasks, currentMember],
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return visibleTasks.filter((t) => {
       if (filter === 'today' && !isTaskDueToday(t)) return false;
-      if (filter === 'pending' && !['todo', 'in_progress'].includes(t.status)) return false;
+      if (filter === 'pending' && !['todo', 'pending', 'in_progress'].includes(t.status)) return false;
       if (filter === 'in_review' && t.status !== 'in_review') return false;
       if (filter === 'completed' && t.status !== 'completed') return false;
       if (filter === 'overdue' && !isTaskOverdue(t) && t.status !== 'overdue') return false;

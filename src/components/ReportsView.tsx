@@ -10,7 +10,7 @@ import {
 } from 'recharts';
 import { Star } from 'lucide-react';
 import { AvatarCircle } from './AvatarCircle';
-import { formatTimestamp, isTaskOverdue, roleLabel } from '../lib/utils';
+import { formatTimestamp, isTaskOverdue, isTaskVisibleToMember, roleLabel } from '../lib/utils';
 import type { ActivityLog, Member, Task } from '../types/meridian';
 
 interface ReportsViewProps {
@@ -40,7 +40,7 @@ export function ReportsView({
 
   const kpis = useMemo(() => {
     const active = tasks.filter((t) =>
-      ['todo', 'in_progress', 'in_review'].includes(t.status),
+      ['todo', 'pending', 'in_progress', 'in_review'].includes(t.status),
     ).length;
     const completed = tasks.filter((t) => t.status === 'completed').length;
     const pendingApprovals = tasks.filter(
@@ -57,18 +57,12 @@ export function ReportsView({
 
   const chartData = useMemo(() => {
     return staff.map((m) => {
-      const mTasks = tasks.filter(
-        (t) =>
-          (t.assignedToUids?.includes(m.uid) ||
-            (t.broadcastAll && m.role === 'employee')) &&
-          t.status !== 'pending_owner_approval' &&
-          t.status !== 'rejected',
-      );
+      const mTasks = tasks.filter((t) => isTaskVisibleToMember(t, m));
       return {
         name: m.displayName.split(' ')[0],
         completed: mTasks.filter((t) => t.status === 'completed').length,
         active: mTasks.filter((t) =>
-          ['todo', 'in_progress', 'in_review'].includes(t.status),
+          ['todo', 'pending', 'in_progress', 'in_review'].includes(t.status),
         ).length,
       };
     });

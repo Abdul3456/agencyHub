@@ -30,10 +30,10 @@ import {
 } from 'lucide-react';
 import { auth, db, googleProvider, testConnection } from './lib/firebase';
 import {
-  addDirectoryMember,
   createOwnerTask,
   createWorkspace,
   decideApproval,
+  ensureActiveInviteToken,
   hydrateUserAccount,
   joinWorkspaceByCode,
   markNotificationRead,
@@ -109,15 +109,15 @@ function MeridianApp() {
     return saved ? saved === 'dark' : false;
   });
 
-  // Capture shareable ?invite=MRD-XXXX token once on load so it survives Google Auth
+  // Capture shareable ?invite=MRD-XXXX token in sessionStorage so it survives Google Auth
   const [pendingInviteCode, setPendingInviteCode] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
     const param = new URLSearchParams(window.location.search).get('invite')?.trim().toUpperCase() || '';
     if (param && /^[A-Z0-9-]+$/.test(param)) {
-      localStorage.setItem('meridian_pending_invite', param);
+      sessionStorage.setItem('meridian_pending_invite', param);
       return param;
     }
-    return localStorage.getItem('meridian_pending_invite') || '';
+    return sessionStorage.getItem('meridian_pending_invite') || '';
   });
 
   const [authReady, setAuthReady] = useState(false);
@@ -220,13 +220,13 @@ function MeridianApp() {
       setHydrating(true);
       try {
         const result = await hydrateUserAccount(fbUser);
-        const storedInvite = (localStorage.getItem('meridian_pending_invite') || '').trim().toUpperCase();
+        const storedInvite = (sessionStorage.getItem('meridian_pending_invite') || '').trim().toUpperCase();
 
         if (result.activeBusinessId) {
           // User already belongs to a persisted workspace — never create a duplicate
           setActiveBusinessId(result.activeBusinessId);
           if (storedInvite) {
-            localStorage.removeItem('meridian_pending_invite');
+            sessionStorage.removeItem('meridian_pending_invite');
             setPendingInviteCode('');
             const url = new URL(window.location.href);
             if (url.searchParams.has('invite')) {
@@ -244,7 +244,7 @@ function MeridianApp() {
               'Team Member',
             );
             setActiveBusinessId(joined.businessId);
-            localStorage.removeItem('meridian_pending_invite');
+            sessionStorage.removeItem('meridian_pending_invite');
             setPendingInviteCode('');
             const url = new URL(window.location.href);
             if (url.searchParams.has('invite')) {
@@ -252,8 +252,7 @@ function MeridianApp() {
               window.history.replaceState({}, '', url.pathname + url.search + url.hash);
             }
             pushToast({
-              title: `Joined ${joined.businessName}`,
-              description: 'Role: Employee',
+              title: `Joined ${joined.businessName} as Employee`,
               tone: 'success',
             });
           } catch (joinErr) {
@@ -407,6 +406,14 @@ function MeridianApp() {
   }, [tasks, drawerOpen, drawerMode, drawerTask]);
 
   async function handleGoogleSignIn() {
+    // Re-persist any URL ?invite token in sessionStorage immediately before OAuth popup
+    if (typeof window !== 'undefined') {
+      const param = new URLSearchParams(window.location.search).get('invite')?.trim().toUpperCase() || '';
+      if (param && /^[A-Z0-9-]+$/.test(param)) {
+        sessionStorage.setItem('meridian_pending_invite', param);
+        setPendingInviteCode(param);
+      }
+    }
     setAuthLoading(true);
     try {
       await signInWithPopup(auth, googleProvider);
@@ -552,8 +559,13 @@ function MeridianApp() {
           onCreateWorkspace={handleCreateWorkspace}
           onJoinWorkspace={async (code, role, title) => {
             await handleJoinWorkspace(code, role, title);
-            localStorage.removeItem('meridian_pending_invite');
+            sessionStorage.removeItem('meridian_pending_invite');
             setPendingInviteCode('');
+            const url = new URL(window.location.href);
+            if (url.searchParams.has('invite')) {
+              url.searchParams.delete('invite');
+              window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+            }
           }}
           onSignOut={handleSignOut}
         />
@@ -829,16 +841,23 @@ function MeridianApp() {
               tasks={tasks}
               activityLogs={activityLogs}
               onApproveDecision={async (task, decision) => {
-                await decideApproval(business.id, task, currentMember, decision, '');
-                pushToast({
-                  title:
-                    decision === 'approve'
-                      ? `${task.taskCode} approved`
-                      : `${task.taskCode} rejected`,
-                  description:
-                    decision === 'approve' ? 'Dispatched to assignees' : 'Manager notified',
-                  tone: decision === 'approve' ? 'success' : 'default',
-                });
+                try {
+                  const res = await decideApproval(business.id, task, currentMember, decision, '');
+                  pushToast({
+                    title:
+                      decision === 'approve'
+                        ? `${task.taskCode} approved and delivered to ${res.deliveredLabel}`
+                        : `${task.taskCode} rejected`,
+                    description: decision === 'reject' ? 'Manager notified' : undefined,
+                    tone: decision === 'approve' ? 'success' : 'default',
+                  });
+                } catch (err) {
+                  pushToast({
+                    title: 'Could not process approval',
+                    description: err instanceof Error ? err.message : 'Please try again.',
+                    tone: 'error',
+                  });
+                }
               }}
               onSelectTask={(task) => {
                 setDrawerTask(task);
@@ -856,16 +875,15 @@ function MeridianApp() {
               tasks={tasks}
               currentMember={currentMember}
               initialSelectedUid={teamSelectedUid}
-              onAddMember={async (payload) => {
-                await addDirectoryMember(
-                  business.id,
-                  currentMember,
-                  payload,
-                  members.length,
-                );
+              onEnsureInvite={async () => {
+                await ensureActiveInviteToken(business, currentMember);
+              }}
+              onRegenerateInvite={async () => {
+                const nextCode = await regenerateInviteCode(business, currentMember);
+                setBusiness({ ...business, inviteCode: nextCode });
                 pushToast({
-                  title: `${payload.displayName} added`,
-                  description: `Role: ${payload.role}`,
+                  title: 'Invite link regenerated',
+                  description: nextCode,
                   tone: 'success',
                 });
               }}
@@ -938,16 +956,24 @@ function MeridianApp() {
             <ApprovalsView
               tasks={tasks}
               onDecide={async (task, decision, note) => {
-                await decideApproval(business.id, task, currentMember, decision, note);
-                pushToast({
-                  title:
-                    decision === 'approve'
-                      ? `${task.taskCode} approved`
-                      : `${task.taskCode} rejected`,
-                  description:
-                    decision === 'approve' ? 'Dispatched to assignees' : 'Manager notified',
-                  tone: decision === 'approve' ? 'success' : 'default',
-                });
+                try {
+                  const res = await decideApproval(business.id, task, currentMember, decision, note);
+                  pushToast({
+                    title:
+                      decision === 'approve'
+                        ? `${task.taskCode} approved and delivered to ${res.deliveredLabel}`
+                        : `${task.taskCode} rejected`,
+                    description: decision === 'reject' ? 'Manager notified' : undefined,
+                    tone: decision === 'approve' ? 'success' : 'default',
+                  });
+                } catch (err) {
+                  pushToast({
+                    title: 'Could not process approval',
+                    description: err instanceof Error ? err.message : 'Please try again.',
+                    tone: 'error',
+                  });
+                  throw err;
+                }
               }}
             />
           )}

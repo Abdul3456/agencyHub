@@ -11,6 +11,7 @@ interface ApprovalsViewProps {
 export function ApprovalsView({ tasks, onDecide }: ApprovalsViewProps) {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState('');
 
   const pending = tasks.filter((t) => t.status === 'pending_owner_approval');
   const history = tasks
@@ -18,9 +19,12 @@ export function ApprovalsView({ tasks, onDecide }: ApprovalsViewProps) {
     .slice(0, 15);
 
   async function handleAction(task: Task, decision: 'approve' | 'reject') {
+    setActionError('');
     setBusyId(task.id);
     try {
       await onDecide(task, decision, notes[task.id] || '');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to process approval.');
     } finally {
       setBusyId(null);
     }
@@ -34,6 +38,12 @@ export function ApprovalsView({ tasks, onDecide }: ApprovalsViewProps) {
           Manager task delegations stay queued here until you approve or reject them.
         </p>
       </div>
+
+      {actionError && (
+        <div className="rounded-lg border border-[#DC2626]/30 bg-[#DC2626]/8 px-4 py-3 text-[13px] text-[#DC2626] dark:text-[#F87171]">
+          {actionError}
+        </div>
+      )}
 
       <div className="space-y-3">
         {pending.length === 0 ? (

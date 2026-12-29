@@ -2,12 +2,14 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   Copy,
   Link2,
   List,
   MessageSquare,
   Network,
   Plus,
+  RefreshCw,
   Search,
   Send,
   Star,
@@ -16,8 +18,15 @@ import {
 } from 'lucide-react';
 import { AvatarCircle } from './AvatarCircle';
 import { sendDirectMessage } from '../lib/workspaceService';
-import { formatShortDate, isTaskOverdue, roleLabel, statusLabel } from '../lib/utils';
-import type { Business, Member, Task, ToastMessage, UserRole } from '../types/meridian';
+import {
+  buildInviteUrl,
+  formatShortDate,
+  isTaskOverdue,
+  isTaskVisibleToMember,
+  roleLabel,
+  statusLabel,
+} from '../lib/utils';
+import type { Business, Member, Task, ToastMessage } from '../types/meridian';
 
 interface TeamViewProps {
   business: Business;
@@ -25,13 +34,8 @@ interface TeamViewProps {
   tasks: Task[];
   currentMember: Member;
   initialSelectedUid?: string | null;
-  onAddMember: (payload: {
-    displayName: string;
-    email: string;
-    role: 'manager' | 'employee';
-    title: string;
-    salary?: number;
-  }) => Promise<void>;
+  onEnsureInvite?: () => Promise<void>;
+  onRegenerateInvite: () => Promise<void>;
   onRemoveMember: (member: Member) => Promise<void>;
   onUpdateMemberMeta: (
     target: Member,
@@ -51,7 +55,8 @@ export function TeamView({
   tasks,
   currentMember,
   initialSelectedUid,
-  onAddMember,
+  onEnsureInvite,
+  onRegenerateInvite,
   onRemoveMember,
   onUpdateMemberMeta,
   onQuickAssignTask,
@@ -69,13 +74,9 @@ export function TeamView({
   const [roleFilter, setRoleFilter] = useState<'all' | 'manager' | 'employee'>('all');
   const [selectedUid, setSelectedUid] = useState<string | null>(initialSelectedUid || null);
 
-  const [addOpen, setAddOpen] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newEmail, setNewEmail] = useState('');
-  const [newRole, setNewRole] = useState<'manager' | 'employee'>('employee');
-  const [newTitle, setNewTitle] = useState('');
-  const [newSalary, setNewSalary] = useState('');
-  const [adding, setAdding] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   const [confirmRemove, setConfirmRemove] = useState<Member | null>(null);
   const [removing, setRemoving] = useState(false);
@@ -117,37 +118,34 @@ export function TeamView({
   );
 
   function memberTaskMetrics(member: Member) {
-    const mTasks = tasks.filter(
-      (t) =>
-        t.status !== 'pending_owner_approval' &&
-        t.status !== 'rejected' &&
-        (t.assignedToUids?.includes(member.uid) || (t.broadcastAll && member.role === 'employee')),
+    const mTasks = tasks.filter((t) => isTaskVisibleToMember(t, member));
+    const open = mTasks.filter((t) =>
+      ['pending', 'todo', 'in_progress', 'in_review', 'overdue'].includes(t.status),
     );
-    const open = mTasks.filter((t) => ['todo', 'in_progress', 'in_review', 'overdue'].includes(t.status));
     const overdue = open.filter((t) => isTaskOverdue(t) || t.status === 'overdue');
     const proofs = mTasks.flatMap((t) => (t.proofOfWork || []).map((p) => ({ ...p, taskCode: t.taskCode })));
     return { all: mTasks, open, overdue, proofs };
   }
 
-  async function handleAddSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newName.trim() || !newEmail.trim()) return;
-    setAdding(true);
+  function handleOpenInviteModal() {
+    setInviteOpen(true);
+    setCopiedLink(false);
+    void onEnsureInvite?.();
+  }
+
+  function handleCopyLinkClick() {
+    onCopyInviteLink();
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 1800);
+  }
+
+  async function handleRegenerateClick() {
+    setRegenerating(true);
     try {
-      await onAddMember({
-        displayName: newName,
-        email: newEmail,
-        role: newRole,
-        title: newTitle || (newRole === 'manager' ? 'Team Manager' : 'Team Member'),
-        salary: newSalary ? Number(newSalary) : 0,
-      });
-      setNewName('');
-      setNewEmail('');
-      setNewTitle('');
-      setNewSalary('');
-      setAddOpen(false);
+      await onRegenerateInvite();
+      setCopiedLink(false);
     } finally {
-      setAdding(false);
+      setRegenerating(false);
     }
   }
 
@@ -341,7 +339,7 @@ export function TeamView({
           {isOwner && (
             <button
               type="button"
-              onClick={() => setAddOpen(true)}
+              onClick={handleOpenInviteModal}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md btn-primary text-[12px] font-medium"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -803,21 +801,26 @@ export function TeamView({
         )}
       </div>
 
-      {/* Add Member Modal */}
-      {addOpen && (
+      {/* Frosted-glass Invite Link Modal */}
+      {inviteOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
-          onClick={() => setAddOpen(false)}
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setInviteOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-xl surface-bg border line-border p-6 shadow-xl"
+            className="w-full max-w-md rounded-xl bg-white/90 dark:bg-[#161616]/90 backdrop-blur-2xl border line-border p-6 shadow-2xl"
           >
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-[16px] font-semibold">Add team member</h2>
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-[16px] font-semibold tracking-[-0.02em]">Invite team member</h2>
+                <p className="text-[12.5px] ink-muted mt-0.5">
+                  Share this link with your employee to join {business.name}.
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setAddOpen(false)}
+                onClick={() => setInviteOpen(false)}
                 aria-label="Close"
                 className="p-1 rounded ink-muted hover:text-[var(--text-primary)]"
               >
@@ -825,83 +828,79 @@ export function TeamView({
               </button>
             </div>
 
-            <form onSubmit={handleAddSubmit} className="space-y-3.5">
+            <div className="space-y-4">
+              {/* Shareable URL */}
               <div>
-                <label className="block text-[12px] font-medium ink-muted mb-1">Full name</label>
-                <input
-                  required
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  placeholder="Elena Chen"
-                  className="w-full px-3 py-2 rounded-md ui-input text-[13px]"
-                />
-              </div>
-              <div>
-                <label className="block text-[12px] font-medium ink-muted mb-1">Email</label>
-                <input
-                  required
-                  type="email"
-                  value={newEmail}
-                  onChange={(e) => setNewEmail(e.target.value)}
-                  placeholder="elena@company.com"
-                  className="w-full px-3 py-2 rounded-md ui-input text-[13px]"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                {(['manager', 'employee'] as UserRole[]).map((role) => (
+                <label className="block text-[12px] font-medium ink-muted mb-1.5">
+                  Employee invite link
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    readOnly
+                    value={buildInviteUrl(business.inviteCode)}
+                    onFocus={(e) => e.currentTarget.select()}
+                    aria-label="Employee invite link"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-md ui-input font-mono text-[12px]"
+                  />
                   <button
-                    key={role}
                     type="button"
-                    onClick={() => setNewRole(role as 'manager' | 'employee')}
-                    className={`py-2 rounded-md border text-[13px] font-medium transition-colors ${
-                      newRole === role
-                        ? 'border-[var(--text-primary)] subtle-bg ink-primary'
-                        : 'line-border ink-muted'
-                    }`}
+                    onClick={handleCopyLinkClick}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md btn-primary text-[12px] font-medium shrink-0"
                   >
-                    {roleLabel(role)}
+                    {copiedLink ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy link</span>
+                      </>
+                    )}
                   </button>
-                ))}
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[12px] font-medium ink-muted mb-1">Title</label>
-                  <input
-                    value={newTitle}
-                    onChange={(e) => setNewTitle(e.target.value)}
-                    placeholder={newRole === 'manager' ? 'Operations Lead' : 'Designer'}
-                    className="w-full px-3 py-2 rounded-md ui-input text-[13px]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[12px] font-medium ink-muted mb-1">Salary / mo (opt)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={newSalary}
-                    onChange={(e) => setNewSalary(e.target.value)}
-                    placeholder="4500"
-                    className="w-full px-3 py-2 rounded-md ui-input font-mono text-[13px] tabular-nums"
-                  />
                 </div>
               </div>
-              <div className="pt-1 flex justify-end gap-2">
+
+              {/* Token + Regenerate */}
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg border line-border subtle-bg">
+                <div className="min-w-0">
+                  <p className="text-[11px] ink-muted">Active invite code</p>
+                  <button
+                    type="button"
+                    onClick={onCopyInvite}
+                    className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-[13px] font-semibold tabular-nums ink-primary hover:opacity-75 transition-opacity"
+                  >
+                    <span>{business.inviteCode}</span>
+                    <Copy className="w-3 h-3 ink-muted" />
+                  </button>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setAddOpen(false)}
-                  className="px-3.5 py-2 rounded-md btn-secondary text-[13px] font-medium"
+                  disabled={regenerating}
+                  onClick={handleRegenerateClick}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md btn-secondary text-[12px] font-medium shrink-0 disabled:opacity-50"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={adding}
-                  className="px-4 py-2 rounded-md btn-primary text-[13px] font-medium"
-                >
-                  {adding ? 'Adding...' : 'Add member'}
+                  <RefreshCw className={`w-3.5 h-3.5 ${regenerating ? 'animate-spin' : ''}`} />
+                  <span>{regenerating ? 'Rotating...' : 'Regenerate link'}</span>
                 </button>
               </div>
-            </form>
+
+              {/* Guidance Note */}
+              <p className="text-[12.5px] ink-muted leading-relaxed">
+                Anyone who opens this link and signs in with Google joins as an Employee. You can promote them to Manager anytime.
+              </p>
+
+              <div className="pt-1 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setInviteOpen(false)}
+                  className="px-4 py-2 rounded-md btn-secondary text-[13px] font-medium"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

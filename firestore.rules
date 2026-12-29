@@ -117,6 +117,18 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidBusinessInvite(data) {
+      return data.keys().hasAll(['token', 'businessId', 'businessName', 'role', 'createdBy', 'active', 'createdAt'])
+        && data.keys().hasOnly(['token', 'businessId', 'businessName', 'role', 'createdBy', 'active', 'createdAt'])
+        && isValidCode(data.token)
+        && isValidId(data.businessId)
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120
+        && data.role == 'employee'
+        && isValidId(data.createdBy)
+        && data.active is bool
+        && data.createdAt is timestamp;
+    }
+
     function isValidBusiness(data) {
       return data.keys().hasAll(['id', 'name', 'ownerUid', 'inviteCode', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['id', 'name', 'industry', 'ownerUid', 'inviteCode', 'createdAt', 'updatedAt'])
@@ -149,23 +161,30 @@ service cloud.firestore {
 
     function isValidTask(data) {
       return data.keys().hasAll(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'assignmentType', 'broadcastAll', 'assignedToUids', 'createdByUid', 'createdByName', 'createdByRole', 'startDate', 'deadline', 'progress', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'assignmentType', 'targetEmployeeCode', 'broadcastAll', 'assignedToUids', 'createdByUid', 'createdByName', 'createdByRole', 'approvedByUid', 'startDate', 'deadline', 'progress', 'attachments', 'proofOfWork', 'rating', 'reviewNote', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'businessId', 'taskCode', 'title', 'description', 'priority', 'status', 'approvalStatus', 'assignmentType', 'targetEmployeeCode', 'targetType', 'assignedTo', 'broadcastAll', 'assignedToUids', 'assignedToEmployeeCodes', 'createdByUid', 'createdByName', 'createdByRole', 'approvedByUid', 'approvedBy', 'approvedAt', 'startDate', 'deadline', 'progress', 'attachments', 'proofOfWork', 'rating', 'reviewNote', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.businessId)
         && data.taskCode is string && data.taskCode.size() >= 3 && data.taskCode.size() <= 24
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
         && data.description is string && data.description.size() <= 10000
         && data.priority in ['Low', 'Medium', 'High', 'Urgent']
-        && data.status in ['todo', 'in_progress', 'in_review', 'completed', 'overdue', 'pending_owner_approval', 'rejected']
+        && data.status in ['todo', 'pending', 'in_progress', 'in_review', 'completed', 'overdue', 'pending_owner_approval', 'rejected']
+        && (!('approvalStatus' in data) || data.approvalStatus in ['approved', 'pending_owner_approval', 'rejected', 'none'])
         && data.assignmentType in ['owner_direct', 'manager_request_specific', 'manager_request_all']
         && isOptionalString(data, 'targetEmployeeCode', 24)
+        && (!('targetType' in data) || data.targetType in ['single', 'all'])
+        && isOptionalString(data, 'assignedTo', 128)
         && data.broadcastAll is bool
         && data.assignedToUids is list && data.assignedToUids.size() <= 50
         && (data.assignedToUids.size() == 0 || data.assignedToUids[0] is string)
+        && isBoundedList(data, 'assignedToEmployeeCodes', 50)
+        && (!('assignedToEmployeeCodes' in data) || data.assignedToEmployeeCodes.size() == 0 || data.assignedToEmployeeCodes[0] is string)
         && isValidId(data.createdByUid)
         && data.createdByName is string && data.createdByName.size() <= 120
         && isValidRole(data.createdByRole)
         && isOptionalString(data, 'approvedByUid', 128)
+        && isOptionalString(data, 'approvedBy', 128)
+        && (!('approvedAt' in data) || data.approvedAt is timestamp)
         && data.startDate is string && data.startDate.size() <= 40
         && data.deadline is string && data.deadline.size() <= 40
         && data.progress is number && data.progress >= 0 && data.progress <= 100
@@ -324,6 +343,28 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'inviteCode', 'updatedAt']);
       allow delete: if isVerified() && isValidId(businessId) && isBusinessOwner(businessId);
 
+      // --- 30. Revocable Shareable Invite Links ---
+      match /invites/{inviteToken} {
+        allow get: if isSignedIn() && isValidId(businessId) && isValidCode(inviteToken);
+        allow list: if isSignedIn() && isBusinessOwner(businessId);
+        allow create: if isVerified() && isValidId(businessId) && isValidCode(inviteToken)
+          && isValidBusinessInvite(incoming())
+          && incoming().token == inviteToken
+          && incoming().businessId == businessId
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && (isBusinessOwner(businessId) || getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid);
+        allow update: if isVerified() && isValidId(businessId) && isValidCode(inviteToken)
+          && isBusinessOwner(businessId)
+          && isValidBusinessInvite(incoming())
+          && incoming().token == existing().token
+          && incoming().businessId == existing().businessId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'businessName']);
+        allow delete: if isVerified() && isValidId(businessId) && isValidCode(inviteToken) && isBusinessOwner(businessId);
+      }
+
       // --- 3a. Workspace Members ---
       match /members/{memberUid} {
         allow get: if isSignedIn() && isValidId(businessId) && isValidId(memberUid) && isBusinessMember(businessId);
@@ -385,13 +426,17 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             (isBusinessOwner(businessId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'description', 'priority', 'status', 'assignedToUids', 'targetEmployeeCode',
-              'broadcastAll', 'approvedByUid', 'startDate', 'deadline', 'progress',
-              'attachments', 'proofOfWork', 'rating', 'reviewNote', 'updatedAt'
+              'title', 'description', 'priority', 'status', 'approvalStatus', 'assignedToUids',
+              'assignedToEmployeeCodes', 'assignedTo', 'targetType', 'targetEmployeeCode',
+              'broadcastAll', 'approvedByUid', 'approvedBy', 'approvedAt', 'startDate', 'deadline',
+              'progress', 'attachments', 'proofOfWork', 'rating', 'reviewNote', 'updatedAt'
             ])) ||
-            ((request.auth.uid in existing().assignedToUids || existing().broadcastAll == true)
-              && existing().status in ['todo', 'in_progress', 'in_review', 'overdue']
-              && incoming().status in ['todo', 'in_progress', 'in_review']
+            ((request.auth.uid in existing().assignedToUids
+                || ('assignedTo' in existing() && existing().assignedTo == request.auth.uid)
+                || ('targetType' in existing() && existing().targetType == 'all')
+                || existing().broadcastAll == true)
+              && existing().status in ['todo', 'pending', 'in_progress', 'in_review', 'overdue']
+              && incoming().status in ['todo', 'pending', 'in_progress', 'in_review']
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'proofOfWork', 'attachments', 'updatedAt']))
           );
         allow delete: if isVerified() && isValidId(businessId) && isValidId(taskId) && isBusinessOwner(businessId);

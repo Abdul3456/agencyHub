@@ -1,6 +1,13 @@
 import { useMemo } from 'react';
 import { ArrowRight, Check, X } from 'lucide-react';
-import { formatShortDate, formatTimestamp, isTaskDueToday, isTaskOverdue, statusLabel } from '../lib/utils';
+import {
+  formatShortDate,
+  formatTimestamp,
+  isTaskDueToday,
+  isTaskOverdue,
+  isTaskVisibleToMember,
+  statusLabel,
+} from '../lib/utils';
 import type { ActivityLog, Member, Task, WorkspaceTab } from '../types/meridian';
 
 interface OverviewViewProps {
@@ -27,7 +34,7 @@ export function OverviewView({
   const ownerStats = useMemo(() => {
     const activeTeam = members.filter((m) => m.status !== 'removed').length;
     const openTasks = tasks.filter((t) =>
-      ['todo', 'in_progress', 'in_review', 'overdue'].includes(t.status),
+      ['todo', 'pending', 'in_progress', 'in_review', 'overdue'].includes(t.status),
     ).length;
     const pendingApprovals = tasks.filter((t) => t.status === 'pending_owner_approval').length;
     const overdue = tasks.filter((t) => isTaskOverdue(t) || t.status === 'overdue').length;
@@ -40,21 +47,14 @@ export function OverviewView({
   );
 
   const myTasks = useMemo(
-    () =>
-      tasks.filter(
-        (t) =>
-          t.status !== 'pending_owner_approval' &&
-          t.status !== 'rejected' &&
-          (t.assignedToUids?.includes(currentMember.uid) ||
-            (t.broadcastAll && currentMember.role === 'employee')),
-      ),
+    () => tasks.filter((t) => isTaskVisibleToMember(t, currentMember)),
     [tasks, currentMember],
   );
 
   const memberStats = useMemo(() => {
     return {
       today: myTasks.filter((t) => isTaskDueToday(t) && t.status !== 'completed').length,
-      pending: myTasks.filter((t) => ['todo', 'in_progress'].includes(t.status)).length,
+      pending: myTasks.filter((t) => ['todo', 'pending', 'in_progress'].includes(t.status)).length,
       inReview: myTasks.filter((t) => t.status === 'in_review').length,
       completed: myTasks.filter((t) => t.status === 'completed').length,
       overdue: myTasks.filter((t) => isTaskOverdue(t)).length,

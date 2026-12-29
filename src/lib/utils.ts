@@ -1,5 +1,5 @@
 import { format, isBefore, isToday, parseISO, startOfDay } from 'date-fns';
-import type { Task, TaskStatus } from '../types/meridian';
+import type { Member, Task, TaskStatus } from '../types/meridian';
 
 export function cn(...classes: Array<string | false | null | undefined>): string {
   return classes.filter(Boolean).join(' ');
@@ -110,9 +110,41 @@ export function isTaskDueToday(task: Task): boolean {
   }
 }
 
+export function isTaskVisibleToMember(task: Task, member: Member): boolean {
+  if (task.status === 'pending_owner_approval' || task.status === 'rejected') {
+    return false;
+  }
+  if (task.approvalStatus && task.approvalStatus !== 'approved' && task.approvalStatus !== 'none') {
+    return false;
+  }
+  if (member.role === 'owner') {
+    return true;
+  }
+  const memberCode = (member.employeeCode || '').trim().toUpperCase();
+  const inUids = Array.isArray(task.assignedToUids) && task.assignedToUids.includes(member.uid);
+  const directUid = task.assignedTo === member.uid;
+  const inCodes =
+    Boolean(memberCode) &&
+    Array.isArray(task.assignedToEmployeeCodes) &&
+    task.assignedToEmployeeCodes.some((c) => (c || '').trim().toUpperCase() === memberCode);
+  const isBroadcast =
+    task.targetType === 'all' ||
+    task.assignedTo === 'ALL' ||
+    task.broadcastAll === true;
+
+  if (inUids || directUid || inCodes) {
+    return true;
+  }
+  if (isBroadcast && member.role === 'employee') {
+    return true;
+  }
+  return false;
+}
+
 export function statusLabel(status: TaskStatus): string {
   switch (status) {
     case 'todo': return 'Assigned';
+    case 'pending': return 'Pending';
     case 'in_progress': return 'In progress';
     case 'in_review': return 'In review';
     case 'completed': return 'Completed';

@@ -41,6 +41,21 @@
       },
       "required": ["code", "businessId", "businessName", "ownerUid", "active", "createdAt"]
     },
+    "BusinessInvite": {
+      "title": "BusinessInvite",
+      "description": "Shareable workspace invite token stored under the business for revocable employee onboarding.",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "maxLength": 24, "pattern": "^[A-Z0-9\\-]+$" },
+        "businessId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["employee"] },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["token", "businessId", "businessName", "role", "createdBy", "active", "createdAt"]
+    },
     "Business": {
       "title": "Business",
       "description": "Organization workspace owned by a single Owner UID.",
@@ -88,15 +103,21 @@
         "title": { "type": "string", "maxLength": 200 },
         "description": { "type": "string", "maxLength": 10000 },
         "priority": { "type": "string", "enum": ["Low", "Medium", "High", "Urgent"] },
-        "status": { "type": "string", "enum": ["todo", "in_progress", "in_review", "completed", "overdue", "pending_owner_approval", "rejected"] },
+        "status": { "type": "string", "enum": ["todo", "pending", "in_progress", "in_review", "completed", "overdue", "pending_owner_approval", "rejected"] },
+        "approvalStatus": { "type": "string", "enum": ["approved", "pending_owner_approval", "rejected", "none"] },
         "assignmentType": { "type": "string", "enum": ["owner_direct", "manager_request_specific", "manager_request_all"] },
         "targetEmployeeCode": { "type": "string", "maxLength": 24 },
+        "targetType": { "type": "string", "enum": ["single", "all"] },
+        "assignedTo": { "type": "string", "maxLength": 128 },
         "broadcastAll": { "type": "boolean" },
         "assignedToUids": { "type": "array" },
+        "assignedToEmployeeCodes": { "type": "array" },
         "createdByUid": { "type": "string", "maxLength": 128 },
         "createdByName": { "type": "string", "maxLength": 120 },
         "createdByRole": { "type": "string", "enum": ["owner", "manager", "employee"] },
         "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "approvedAt": { "type": "string", "format": "date-time" },
         "startDate": { "type": "string", "maxLength": 40 },
         "deadline": { "type": "string", "maxLength": 40 },
         "progress": { "type": "number" },
@@ -209,6 +230,10 @@
     "/businesses/{businessId}": {
       "schema": { "$ref": "#/entities/Business" },
       "description": "Organization workspace metadata."
+    },
+    "/businesses/{businessId}/invites/{inviteToken}": {
+      "schema": { "$ref": "#/entities/BusinessInvite" },
+      "description": "Shareable workspace invite tokens for employee auto-join onboarding."
     },
     "/businesses/{businessId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/Member" },

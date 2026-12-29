@@ -4,12 +4,15 @@ export type TaskPriority = 'Low' | 'Medium' | 'High' | 'Urgent';
 
 export type TaskStatus =
   | 'todo'
+  | 'pending'
   | 'in_progress'
   | 'in_review'
   | 'completed'
   | 'overdue'
   | 'pending_owner_approval'
   | 'rejected';
+
+export type ApprovalStatus = 'approved' | 'pending_owner_approval' | 'rejected' | 'none';
 
 export type AssignmentType =
   | 'owner_direct'
@@ -97,14 +100,20 @@ export interface Task {
   description: string;
   priority: TaskPriority;
   status: TaskStatus;
+  approvalStatus?: ApprovalStatus;
   assignmentType: AssignmentType;
   targetEmployeeCode?: string;
+  targetType?: 'single' | 'all';
+  assignedTo?: string;
   broadcastAll: boolean;
   assignedToUids: string[];
+  assignedToEmployeeCodes?: string[];
   createdByUid: string;
   createdByName: string;
   createdByRole: UserRole;
   approvedByUid?: string;
+  approvedBy?: string;
+  approvedAt?: unknown;
   startDate: string;
   deadline: string;
   progress: number;

@@ -1,4 +1,5 @@
 import {
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -201,12 +202,23 @@ export async function createWorkspace(
     createdAt: serverTimestamp(),
   };
 
+  const businessInviteData = {
+    token: inviteCode,
+    businessId,
+    businessName: cleanName,
+    role: 'employee' as const,
+    createdBy: uid,
+    active: true,
+    createdAt: serverTimestamp(),
+  };
+
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'businesses', businessId), businessData);
     batch.set(doc(db, `businesses/${businessId}/members`, uid), ownerMemberData);
     batch.set(doc(db, `users/${uid}/memberships`, businessId), membershipData);
     batch.set(doc(db, 'inviteCodes', inviteCode), inviteData);
+    batch.set(doc(db, `businesses/${businessId}/invites`, inviteCode), businessInviteData);
     batch.update(doc(db, 'users', uid), {
       activeBusinessId: businessId,
       updatedAt: serverTimestamp(),
@@ -260,12 +272,31 @@ export async function joinWorkspaceByCode(
   }
 
   if (!invite || !invite.active) {
-    throw new Error('This invite code is no longer active.');
+    throw new Error('This invite link has been revoked or is no longer active.');
+  }
+
+  // Cross-check the business-scoped invite token document if it exists
+  try {
+    const bizInviteSnap = await getDoc(
+      doc(db, `businesses/${invite.businessId}/invites`, code),
+    );
+    if (bizInviteSnap.exists()) {
+      const bizInvite = bizInviteSnap.data() as { active?: boolean };
+      if (bizInvite.active === false) {
+        throw new Error('This invite link has been revoked by the workspace owner.');
+      }
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('revoked')) {
+      throw error;
+    }
+    // Fall back to inviteCodes lookup if subcollection doc isn't present on legacy workspaces
   }
 
   const uid = firebaseUser.uid;
   const businessId = invite.businessId;
-  const empCode = generateEmployeeCode(role, Math.floor(Math.random() * 80));
+  const num = 1000 + Math.floor(Math.random() * 9000);
+  const empCode = role === 'employee' ? `EMP-${num}` : generateEmployeeCode(role, Math.floor(Math.random() * 80));
 
   const memberData = {
     uid,
@@ -312,6 +343,30 @@ export async function joinWorkspaceByCode(
   return { businessId, businessName: invite.businessName };
 }
 
+export async function ensureActiveInviteToken(
+  business: Business,
+  actor: Member,
+): Promise<string> {
+  const token = business.inviteCode.trim().toUpperCase();
+  try {
+    const snap = await getDoc(doc(db, `businesses/${business.id}/invites`, token));
+    if (!snap.exists()) {
+      await setDoc(doc(db, `businesses/${business.id}/invites`, token), {
+        token,
+        businessId: business.id,
+        businessName: business.name,
+        role: 'employee',
+        createdBy: actor.uid,
+        active: true,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Non-fatal backfill for legacy workspaces
+  }
+  return token;
+}
+
 export async function regenerateInviteCode(
   business: Business,
   actor: Member,
@@ -319,6 +374,7 @@ export async function regenerateInviteCode(
   const nextCode = generateInviteCode();
   try {
     const batch = writeBatch(db);
+    // Create new top-level lookup and business-scoped invite token
     batch.set(doc(db, 'inviteCodes', nextCode), {
       code: nextCode,
       businessId: business.id,
@@ -327,15 +383,36 @@ export async function regenerateInviteCode(
       active: true,
       createdAt: serverTimestamp(),
     });
+    batch.set(doc(db, `businesses/${business.id}/invites`, nextCode), {
+      token: nextCode,
+      businessId: business.id,
+      businessName: business.name,
+      role: 'employee',
+      createdBy: actor.uid,
+      active: true,
+      createdAt: serverTimestamp(),
+    });
+    // Revoke previous top-level invite code
     batch.update(doc(db, 'inviteCodes', business.inviteCode), {
       active: false,
       businessName: business.name,
     });
+    // Update business pointer
     batch.update(doc(db, 'businesses', business.id), {
       inviteCode: nextCode,
       updatedAt: serverTimestamp(),
     });
     await batch.commit();
+
+    // Best-effort revoke old business-scoped invite doc (may not exist on legacy workspaces)
+    try {
+      await updateDoc(doc(db, `businesses/${business.id}/invites`, business.inviteCode), {
+        active: false,
+        businessName: business.name,
+      });
+    } catch {
+      // ignore missing legacy doc
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `businesses/${business.id}`);
   }
@@ -344,8 +421,8 @@ export async function regenerateInviteCode(
     uid: actor.uid,
     name: actor.displayName,
     role: actor.role,
-    action: 'Invite code rotated',
-    detail: `New workspace invite code generated: ${nextCode}`,
+    action: 'Invite link regenerated',
+    detail: `Revoked ${business.inviteCode} and created new invite token ${nextCode}`,
     targetType: 'workspace',
   });
 
@@ -526,6 +603,30 @@ export async function createOwnerTask(
 ): Promise<Task> {
   const id = generateDocId('tsk');
   const taskCode = generateTaskCode();
+  const cleanEmpCode = (payload.targetEmployeeCode || '').trim().toUpperCase().slice(0, 24);
+  const isBroadcast = Boolean(payload.broadcastAll);
+
+  // Resolve employee codes for matching reliability
+  let resolvedCodes: string[] = [];
+  if (cleanEmpCode) {
+    resolvedCodes = [cleanEmpCode];
+  } else if (!isBroadcast && payload.assignedToUids.length > 0) {
+    try {
+      const mSnap = await getDocs(query(collection(db, `businesses/${businessId}/members`), limit(100)));
+      resolvedCodes = mSnap.docs
+        .map((d) => d.data() as Member)
+        .filter((m) => payload.assignedToUids.includes(m.uid) && m.employeeCode)
+        .map((m) => m.employeeCode.trim().toUpperCase());
+    } catch {
+      resolvedCodes = [];
+    }
+  }
+
+  const assignedToValue = isBroadcast
+    ? 'ALL'
+    : payload.assignedToUids.length === 1
+      ? payload.assignedToUids[0]
+      : '';
 
   const taskData = {
     id,
@@ -534,15 +635,21 @@ export async function createOwnerTask(
     title: payload.title.trim().slice(0, 200),
     description: payload.description.trim().slice(0, 10000),
     priority: payload.priority,
-    status: 'todo' as TaskStatus,
+    status: 'pending' as TaskStatus,
+    approvalStatus: 'approved' as const,
     assignmentType: 'owner_direct' as const,
-    targetEmployeeCode: (payload.targetEmployeeCode || '').trim().toUpperCase().slice(0, 24),
-    broadcastAll: Boolean(payload.broadcastAll),
+    targetEmployeeCode: cleanEmpCode,
+    targetType: isBroadcast ? ('all' as const) : ('single' as const),
+    assignedTo: assignedToValue,
+    broadcastAll: isBroadcast,
     assignedToUids: payload.assignedToUids.slice(0, 50),
+    assignedToEmployeeCodes: resolvedCodes.slice(0, 50),
     createdByUid: owner.uid,
     createdByName: owner.displayName,
     createdByRole: 'owner' as UserRole,
     approvedByUid: owner.uid,
+    approvedBy: owner.uid,
+    approvedAt: serverTimestamp(),
     startDate: payload.startDate || todayIso(),
     deadline: payload.deadline || plusDaysIso(3),
     progress: 0,
@@ -580,6 +687,7 @@ export async function createOwnerTask(
 
   return {
     ...taskData,
+    approvedAt: new Date().toISOString(),
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -628,15 +736,19 @@ export async function submitManagerTaskAssignment(
   const assignmentData = {
     id,
     businessId,
-    taskCode: sourceTask.taskCode,
+    taskCode: sourceTask.taskCode.trim().toUpperCase(),
     title: sourceTask.title.slice(0, 200),
     description: (payload.note ? `${sourceTask.description}\n\nManager note: ${payload.note}` : sourceTask.description).slice(0, 10000),
     priority: sourceTask.priority,
     status: 'pending_owner_approval' as TaskStatus,
+    approvalStatus: 'pending_owner_approval' as const,
     assignmentType: broadcastAll ? ('manager_request_all' as const) : ('manager_request_specific' as const),
     targetEmployeeCode: cleanEmpCode,
+    targetType: broadcastAll ? ('all' as const) : ('single' as const),
+    assignedTo: broadcastAll ? 'ALL' : (targetUids[0] || ''),
     broadcastAll,
     assignedToUids: targetUids,
+    assignedToEmployeeCodes: cleanEmpCode ? [cleanEmpCode] : [],
     createdByUid: manager.uid,
     createdByName: manager.displayName,
     createdByRole: 'manager' as UserRole,
@@ -691,15 +803,140 @@ export async function decideApproval(
   owner: Member,
   decision: 'approve' | 'reject',
   reviewNote = '',
-): Promise<void> {
-  const nextStatus: TaskStatus = decision === 'approve' ? 'todo' : 'rejected';
+): Promise<{ deliveredLabel: string; resolvedUids: string[]; resolvedCodes: string[] }> {
+  if (decision === 'reject') {
+    try {
+      await updateDoc(doc(db, `businesses/${businessId}/tasks`, task.id), {
+        status: 'rejected',
+        approvalStatus: 'rejected',
+        approvedByUid: owner.uid,
+        approvedBy: owner.uid,
+        reviewNote: reviewNote.slice(0, 1000),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `businesses/${businessId}/tasks/${task.id}`);
+    }
+
+    await logActivity(businessId, {
+      uid: owner.uid,
+      name: owner.displayName,
+      role: 'owner',
+      action: 'Assignment rejected',
+      detail: `Rejected ${task.taskCode} requested by ${task.createdByName}`,
+      targetType: 'approval',
+    });
+
+    await createNotification(
+      businessId,
+      task.createdByUid,
+      `${task.taskCode} rejected`,
+      reviewNote || 'Owner rejected your assignment request.',
+      'approval',
+    );
+
+    return { deliveredLabel: 'rejected', resolvedUids: [], resolvedCodes: [] };
+  }
+
+  // 1. Find matching task(s) in businesses/{businessId}/tasks by taskCode (trimmed, case-insensitive)
+  const cleanTaskCode = (task.taskCode || '').trim().toUpperCase();
+  const tasksSnap = await getDocs(
+    query(collection(db, `businesses/${businessId}/tasks`), limit(200)),
+  );
+  const allTaskDocs = tasksSnap.docs.map((d) => ({
+    id: d.id,
+    data: d.data() as Task,
+  }));
+  const matchingByCode = allTaskDocs.filter(
+    (entry) => (entry.data.taskCode || '').trim().toUpperCase() === cleanTaskCode,
+  );
+  if (matchingByCode.length === 0) {
+    throw new Error(`No matching task found with code ${cleanTaskCode}.`);
+  }
+
+  // 2. Resolve live target recipients from businesses/{businessId}/members
+  const membersSnap = await getDocs(
+    query(collection(db, `businesses/${businessId}/members`), limit(200)),
+  );
+  const activeMembers = membersSnap.docs
+    .map((d) => d.data() as Member)
+    .filter((m) => m.status !== 'removed');
+
+  const cleanEmpCode = (task.targetEmployeeCode || '').trim().toUpperCase();
+  let targetMembers: Member[] = [];
+
+  if (cleanEmpCode) {
+    const matched = activeMembers.find(
+      (m) => (m.employeeCode || '').trim().toUpperCase() === cleanEmpCode,
+    );
+    if (!matched) {
+      throw new Error(`No active member found with Employee ID ${cleanEmpCode}.`);
+    }
+    targetMembers = [matched];
+  } else {
+    targetMembers = activeMembers.filter((m) => m.role === 'employee');
+    if (targetMembers.length === 0) {
+      throw new Error('No active employees found in this workspace to deliver this task to.');
+    }
+  }
+
+  const resolvedUids = targetMembers.map((m) => m.uid).slice(0, 50);
+  const resolvedCodes = targetMembers
+    .map((m) => (m.employeeCode || '').trim().toUpperCase())
+    .filter(Boolean)
+    .slice(0, 50);
+  const isSingle = resolvedUids.length === 1;
+  const assignedToValue = isSingle ? resolvedUids[0] : 'ALL';
+  const targetTypeValue = isSingle ? 'single' : 'all';
+  const deliveredLabel = isSingle ? (resolvedCodes[0] || targetMembers[0].displayName) : 'all employees';
+
+  // 3. Atomic batch update: delegation request doc + matching canonical task doc(s)
   try {
-    await updateDoc(doc(db, `businesses/${businessId}/tasks`, task.id), {
-      status: nextStatus,
+    const batch = writeBatch(db);
+
+    const requestRef = doc(db, `businesses/${businessId}/tasks`, task.id);
+    batch.update(requestRef, {
+      approvalStatus: 'approved',
+      status: 'pending',
+      assignedToUids: arrayUnion(...resolvedUids),
+      assignedToEmployeeCodes: arrayUnion(...resolvedCodes),
+      assignedTo: assignedToValue,
+      targetType: targetTypeValue,
+      broadcastAll: !isSingle,
+      approvedAt: serverTimestamp(),
+      approvedBy: owner.uid,
       approvedByUid: owner.uid,
       reviewNote: reviewNote.slice(0, 1000),
       updatedAt: serverTimestamp(),
     });
+
+    // Also update any matching owner-created canonical task with the same taskCode
+    for (const entry of matchingByCode) {
+      if (entry.id === task.id) continue;
+      if (entry.data.assignmentType === 'owner_direct') {
+        const canonicalUpdate: Record<string, unknown> = {
+          approvalStatus: 'approved',
+          assignedToUids: arrayUnion(...resolvedUids),
+          assignedToEmployeeCodes: arrayUnion(...resolvedCodes),
+          assignedTo: assignedToValue,
+          targetType: targetTypeValue,
+          broadcastAll: !isSingle,
+          approvedAt: serverTimestamp(),
+          approvedBy: owner.uid,
+          approvedByUid: owner.uid,
+          updatedAt: serverTimestamp(),
+        };
+        if (
+          entry.data.status === 'pending_owner_approval' ||
+          entry.data.status === 'todo'
+        ) {
+          canonicalUpdate.status = 'pending';
+        }
+        batch.update(doc(db, `businesses/${businessId}/tasks`, entry.id), canonicalUpdate);
+      }
+    }
+
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `businesses/${businessId}/tasks/${task.id}`);
   }
@@ -708,27 +945,39 @@ export async function decideApproval(
     uid: owner.uid,
     name: owner.displayName,
     role: 'owner',
-    action: decision === 'approve' ? 'Assignment approved' : 'Assignment rejected',
-    detail: `${decision === 'approve' ? 'Approved' : 'Rejected'} ${task.taskCode} requested by ${task.createdByName}`,
+    action: 'Assignment approved',
+    detail: `Approved ${cleanTaskCode} and delivered to ${deliveredLabel} (requested by ${task.createdByName})`,
     targetType: 'approval',
   });
 
-  if (decision === 'approve') {
-    if (task.broadcastAll) {
-      await createNotification(businessId, 'all', `New task ${task.taskCode}`, task.title, 'task');
-    } else {
-      for (const uid of task.assignedToUids.slice(0, 10)) {
-        await createNotification(businessId, uid, `Assigned ${task.taskCode}`, task.title, 'task');
-      }
+  if (!isSingle) {
+    await createNotification(
+      businessId,
+      'all',
+      `New task ${cleanTaskCode}`,
+      task.title,
+      'task',
+    );
+  } else {
+    for (const uid of resolvedUids.slice(0, 10)) {
+      await createNotification(
+        businessId,
+        uid,
+        `Assigned ${cleanTaskCode}`,
+        task.title,
+        'task',
+      );
     }
   }
   await createNotification(
     businessId,
     task.createdByUid,
-    `${task.taskCode} ${decision === 'approve' ? 'approved' : 'rejected'}`,
-    reviewNote || `Owner ${decision === 'approve' ? 'approved' : 'rejected'} your assignment request.`,
+    `${cleanTaskCode} approved`,
+    reviewNote || `Approved and delivered to ${deliveredLabel}.`,
     'approval',
   );
+
+  return { deliveredLabel, resolvedUids, resolvedCodes };
 }
 
 export async function updateTaskProgress(

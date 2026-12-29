@@ -219,7 +219,12 @@ export function TaskDrawer({
     if (!task) return;
     await updateTaskProgress(businessId, task, currentMember, {
       progress,
-      status: progress >= 100 ? 'in_review' : task.status === 'todo' ? 'in_progress' : task.status,
+      status:
+        progress >= 100
+          ? 'in_review'
+          : task.status === 'todo' || task.status === 'pending'
+            ? 'in_progress'
+            : task.status,
     });
     onToast({ title: 'Progress updated', description: `${progress}%`, tone: 'success' });
   }
@@ -611,13 +616,13 @@ export function TaskDrawer({
                   className="w-full accent-[#111111] dark:accent-[#FFFFFF]"
                 />
                 <div className="flex flex-wrap gap-2">
-                  {task.status === 'todo' && (
+                  {(task.status === 'todo' || task.status === 'pending') && (
                     <button
                       type="button"
                       onClick={handleStartTask}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md btn-primary text-[12px] font-medium"
                     >
-                      <Play className="w-3 h-3" /> Start
+                      <Play className="w-3 h-3" /> Start Task
                     </button>
                   )}
                   <button
